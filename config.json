@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "local-repo": {
+      "command": "python",
+      "args": ["D:/mcp/local_repo_mcp.py"],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

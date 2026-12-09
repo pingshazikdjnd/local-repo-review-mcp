@@ -1,0 +1,9 @@
+{
+  "projects": {
+    "my-app": "D:/work/my-app",
+    "backend-service": "D:/work/backend-service"
+  },
+  "roots": [
+    "D:/work"
+  ]
+}
