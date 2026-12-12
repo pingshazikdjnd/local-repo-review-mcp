@@ -19,6 +19,7 @@ if str(ROOT_DIR) not in sys.path:
 import local_repo_mcp
 from mcp_review.git_ops import resolve_git_executable
 from mcp_review.search import _search_python_fallback_sync
+from mcp_review.security import expand_glob_braces, redact_secrets
 
 FORBIDDEN_SCHEMA_KEYS = {"$ref", "oneOf", "anyOf", "allOf", "not"}
 
@@ -449,6 +450,56 @@ async def test_4_search_anti_flood_and_boundaries(repo: Path) -> None:
     env_ts_paths = sorted(r["path"] for r in res_env_ts["results"])
     assert ".env" not in env_ts_paths
     assert env_ts_paths == ["outside_brace.ts", "src/brace_a.ts"], env_ts_paths
+
+    # 6f. Single-option brace groups stay O(N), and "{}" still raises ValueError
+    assert expand_glob_braces("{a}" * 50000) == ["a" * 50000]
+    try:
+        expand_glob_braces("{}")
+        raise AssertionError("Expected ValueError for '{}'")
+    except ValueError:
+        pass
+
+    # 6g. Empty brace branch (file{,.test}.ts) consistency across ripgrep, single-file path, and python-fallback
+    write_utf8_nobom(repo / "file.ts", "export const EMPTY_BRANCH_NEEDLE = 1;\n")
+    write_utf8_nobom(repo / "file.test.ts", "export const EMPTY_BRANCH_NEEDLE = 2;\n")
+
+    res_empty_rg = await local_repo_mcp.search_code(
+        str(repo), query="EMPTY_BRANCH_NEEDLE", file_glob="file{,.test}.ts",
+    )
+    assert res_empty_rg["ok"] is True and res_empty_rg["search_engine"] == "ripgrep"
+    assert sorted(r["path"] for r in res_empty_rg["results"]) == ["file.test.ts", "file.ts"], res_empty_rg
+
+    res_empty_single = await local_repo_mcp.search_code(
+        str(repo), query="EMPTY_BRANCH_NEEDLE", path="file.ts", file_glob="file{,.test}.ts",
+    )
+    assert res_empty_single["ok"] is True and [r["path"] for r in res_empty_single["results"]] == ["file.ts"]
+
+    res_empty_fb = _search_python_fallback_sync(
+        str(repo), str(repo), query="EMPTY_BRANCH_NEEDLE", is_regex=False, file_glob="file{,.test}.ts",
+        case_sensitive=True, context_lines=0, max_matches=20, max_matches_per_file=5, max_answer_chars=20000,
+    )
+    assert res_empty_fb["ok"] is True and res_empty_fb["search_engine"] == "python-fallback"
+    assert sorted(r["path"] for r in res_empty_fb["results"]) == ["file.test.ts", "file.ts"], res_empty_fb
+
+    # 6h. Character classes containing literal braces/commas
+    assert expand_glob_braces("file[}]x.ts") == ["file[}]x.ts"]
+    assert expand_glob_braces("file[]}]x.ts") == ["file[]}]x.ts"]
+    assert expand_glob_braces("*.{ts,[a,b]}") == ["*.ts", "*.[a,b]"]
+    assert expand_glob_braces("a[b.{ts,tsx}") == ["a[b.ts", "a[b.tsx"]
+
+    write_utf8_nobom(repo / "file{x.ts", "export const CHAR_CLASS_NEEDLE = 1;\n")
+    res_cc_rg = await local_repo_mcp.search_code(
+        str(repo), query="CHAR_CLASS_NEEDLE", file_glob="file[{]x.ts",
+    )
+    assert res_cc_rg["ok"] is True and res_cc_rg["search_engine"] == "ripgrep"
+    assert [r["path"] for r in res_cc_rg["results"]] == ["file{x.ts"], res_cc_rg
+
+    res_cc_fb = _search_python_fallback_sync(
+        str(repo), str(repo), query="CHAR_CLASS_NEEDLE", is_regex=False, file_glob="file[{]x.ts",
+        case_sensitive=True, context_lines=0, max_matches=20, max_matches_per_file=5, max_answer_chars=20000,
+    )
+    assert res_cc_fb["ok"] is True and res_cc_fb["search_engine"] == "python-fallback"
+    assert [r["path"] for r in res_cc_fb["results"]] == ["file{x.ts"], res_cc_fb
     print("[PASS] 4. Search (ripgrep, file_glob + braces, max_matches_per_file, '-'-prefixed query, .github, long-line skip, fallback)")
 
 
@@ -576,6 +627,30 @@ async def test_5_security_and_redaction(repo: Path, sibling_secret_dir: Path) ->
     assert fake_xoxp not in ol_txt
     assert "[REDACTED_SECRET]" in ol_txt
     assert "sk-skeleton-card-container" in ol_txt
+
+    # Underscore / hyphen prefixed github_pat_ and xox[baprs]- redaction
+    prefixed_gh = f"tok_{fake_gh_pat}"
+    prefixed_xoxb = f"token-{fake_xoxb}"
+    prefixed_xoxp = f"my_{fake_xoxp}"
+    prefixed_src = (
+        f'export const P1 = "{prefixed_gh}";\n'
+        f'export const P2 = "{prefixed_xoxb}";\n'
+        f'export const P3 = "{prefixed_xoxp}";\n'
+        f'export const SAFE_AGAIN = "sk-skeleton-card-container";\n'
+    )
+    red_direct, red_direct_cnt = redact_secrets(prefixed_src)
+    assert red_direct_cnt == 3, f"Expected 3 prefixed redactions, got {red_direct_cnt}"
+    for tok in (fake_gh_pat, fake_xoxb, fake_xoxp):
+        assert tok not in red_direct, f"Prefixed token leaked in redact_secrets: {tok}"
+    assert "sk-skeleton-card-container" in red_direct
+
+    write_utf8_nobom(repo / "src/prefixed_secrets.ts", prefixed_src)
+    red_pref_sl = await local_repo_mcp.read_file_slices(str(repo), slices=[{"path": "src/prefixed_secrets.ts"}])
+    assert red_pref_sl["ok"] is True and red_pref_sl["redacted_secrets_count"] == 3, red_pref_sl
+    pref_sl_txt = red_pref_sl["slices"][0]["content"]
+    for tok in (fake_gh_pat, fake_xoxb, fake_xoxp):
+        assert tok not in pref_sl_txt, f"Prefixed token leaked in read_file_slices: {tok}"
+    assert "sk-skeleton-card-container" in pref_sl_txt
     print("[PASS] 5. Security sandbox, sensitive file blocking (.env vs .env.example), secret redaction & false-positive check")
 
 

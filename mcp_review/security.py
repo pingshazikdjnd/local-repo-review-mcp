@@ -101,8 +101,8 @@ _PEM_BLOCK_PATTERN = re.compile(
 _INLINE_SECRET_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"
     r"|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{36}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9])sk-(?:proj|ant|live|test|svcacct)-[A-Za-z0-9_-]{20,}"
     r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9]{24,}"
@@ -756,10 +756,30 @@ def read_text_file_safe(validated: ValidatedPath) -> SafeFileContent:
 MAX_GLOB_BRACE_EXPANSIONS = 32
 
 
+def _find_char_class_end(pattern: str, start: int) -> int:
+    """
+    Find the closing ']' for a glob character class starting at pattern[start] == '['.
+    Supports leading negation ('!' or '^') and a literal ']' as the first class character.
+    Returns the index of the closing ']', or -1 if unclosed.
+    """
+    n = len(pattern)
+    j = start + 1
+    if j < n and pattern[j] in ("!", "^"):
+        j += 1
+    if j < n and pattern[j] == "]":
+        j += 1
+    while j < n:
+        if pattern[j] == "]":
+            return j
+        j += 1
+    return -1
+
+
 def expand_glob_braces(glob_pattern: str, max_expansions: int = MAX_GLOB_BRACE_EXPANSIONS) -> list[str]:
     """
     Lexically expand single-level glob brace expressions (including Cartesian products of
     multiple non-nested brace groups, e.g. '{src,lib}/**/*.{ts,tsx}').
+    Preserves literal braces/commas inside glob character classes '[...]'.
     Raises ValueError on unclosed '{', stray '}', nested braces, exceeding max_expansions,
     empty expanded sub-patterns, or sub-patterns starting with '!' or '-'.
     """
@@ -776,16 +796,30 @@ def expand_glob_braces(glob_pattern: str, max_expansions: int = MAX_GLOB_BRACE_E
 
     while i < n:
         ch = glob_pattern[i]
-        if ch == "{":
-            if literal_buf:
-                segments.append(["".join(literal_buf)])
-                literal_buf.clear()
+        if ch == "[":
+            end = _find_char_class_end(glob_pattern, i)
+            if end != -1:
+                literal_buf.append(glob_pattern[i : end + 1])
+                i = end + 1
+            else:
+                literal_buf.append(ch)
+                i += 1
+        elif ch == "{":
             i += 1
             options: list[str] = []
             opt_buf: list[str] = []
             closed = False
             while i < n:
                 c = glob_pattern[i]
+                if c == "[":
+                    end = _find_char_class_end(glob_pattern, i)
+                    if end != -1:
+                        opt_buf.append(glob_pattern[i : end + 1])
+                        i = end + 1
+                        continue
+                    opt_buf.append(c)
+                    i += 1
+                    continue
                 if c == "{":
                     raise ValueError("Nested braces are not supported in file_glob.")
                 if c == "}":
@@ -801,12 +835,18 @@ def expand_glob_braces(glob_pattern: str, max_expansions: int = MAX_GLOB_BRACE_E
                 i += 1
             if not closed:
                 raise ValueError("Unclosed '{' in file_glob.")
-            total_combinations *= len(options)
-            if total_combinations > max_expansions:
-                raise ValueError(
-                    f"file_glob brace expansion exceeds limit of {max_expansions} combinations."
-                )
-            segments.append(options)
+            if len(options) == 1:
+                literal_buf.append(options[0])
+            else:
+                total_combinations *= len(options)
+                if total_combinations > max_expansions:
+                    raise ValueError(
+                        f"file_glob brace expansion exceeds limit of {max_expansions} combinations."
+                    )
+                if literal_buf:
+                    segments.append(["".join(literal_buf)])
+                    literal_buf.clear()
+                segments.append(options)
         elif ch == "}":
             raise ValueError("Unmatched '}' in file_glob.")
         else:

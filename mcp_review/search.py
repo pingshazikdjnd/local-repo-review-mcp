@@ -202,9 +202,11 @@ async def _search_with_ripgrep(
     if not is_regex:
         cmd.append("-F")
 
-    # Positive caller glob FIRST so forced negative exclusion globs ALWAYS win (last-match-wins in rg)
+    # Positive caller globs FIRST so forced negative exclusion globs ALWAYS win (last-match-wins in rg).
+    # Pass pre-expanded sub-globs so ripgrep, single-file short-circuit, and python-fallback share identical semantics.
     if file_glob:
-        cmd.extend(["--glob", file_glob])
+        for sub_glob in expand_glob_braces(file_glob):
+            cmd.extend(["--glob", sub_glob])
 
     # Exclude dirs/lockfiles/sensitive files via negative globs ONLY (case-insensitive --iglob on Windows)
     neg_flag = "--iglob" if os.name == "nt" else "--glob"
