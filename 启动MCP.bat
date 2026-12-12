@@ -5,7 +5,7 @@ title MCP SuperAssistant 本地代理
 :: 自动切换到当前脚本所在目录，确保能找到同目录下的 config.json
 cd /d "%~dp0"
 
-:: �رձ����ڵĿ��ٱ༭ģʽ��ѡ�����ֻ���ͣ����̨��������´������̿���
+:: 关闭本窗口的快速编辑模式，防止选中文字暂停控制台输出导致代理进程卡死
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0disable-quickedit.ps1"
 
 if not exist "config.json" (

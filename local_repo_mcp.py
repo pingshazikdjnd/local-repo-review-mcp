@@ -283,7 +283,7 @@ async def search_code(
     基于 ripgrep 的高性能零 ReDoS 代码搜索（内置 5s 超时、单文件防刷屏、密钥脱敏与超长行跳过）。
     - query: 搜索关键字或正则表达式（安全支持 '-' 开头关键字）。
     - path: 可选子目录或单文件相对路径。
-    - file_glob: 可选正向通配过滤（如 '*.ts'、'src/**/*.py'）。
+    - file_glob: 可选正向通配过滤（如 '*.ts'、'*.{ts,tsx}'、'src/**/*.py'）。
     - max_matches_per_file: 单文件最多命中条数（默认 5，硬上限 20）。
     """
     try:

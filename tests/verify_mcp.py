@@ -383,7 +383,73 @@ async def test_4_search_anti_flood_and_boundaries(repo: Path) -> None:
     )
     assert fb["ok"] is True and fb["search_engine"] == "python-fallback"
     assert any(r["path"] == ".github/ci.yml" for r in fb["results"])
-    print("[PASS] 4. Search (ripgrep, file_glob, max_matches_per_file, '-'-prefixed query, .github, long-line skip, fallback)")
+
+    # 6. Brace expansion in file_glob across ripgrep, python-fallback, and single-file path short-circuit
+    write_utf8_nobom(repo / "src/brace_a.ts", "export const BRACE_NEEDLE = 'ts';\n")
+    write_utf8_nobom(repo / "src/nested/brace_b.tsx", "export const BRACE_NEEDLE = 'tsx';\n")
+    write_utf8_nobom(repo / "src/brace_c.py", "BRACE_NEEDLE = 'py'\n")
+    write_utf8_nobom(repo / "outside_brace.ts", "export const BRACE_NEEDLE = 'out';\n")
+    write_utf8_nobom(repo / ".env", "BRACE_NEEDLE=secret_env_must_stay_blocked\n")
+
+    # 6a. *.{ts,tsx} via ripgrep & python-fallback
+    res_brace_rg = await local_repo_mcp.search_code(str(repo), query="BRACE_NEEDLE", file_glob="*.{ts,tsx}")
+    assert res_brace_rg["ok"] is True and res_brace_rg["search_engine"] == "ripgrep"
+    rg_brace_paths = sorted(r["path"] for r in res_brace_rg["results"])
+    assert rg_brace_paths == ["outside_brace.ts", "src/brace_a.ts", "src/nested/brace_b.tsx"], rg_brace_paths
+
+    res_brace_fb = _search_python_fallback_sync(
+        str(repo), str(repo), query="BRACE_NEEDLE", is_regex=False, file_glob="*.{ts,tsx}",
+        case_sensitive=True, context_lines=0, max_matches=20, max_matches_per_file=5, max_answer_chars=20000,
+    )
+    assert res_brace_fb["ok"] is True and res_brace_fb["search_engine"] == "python-fallback"
+    fb_brace_paths = sorted(r["path"] for r in res_brace_fb["results"])
+    assert fb_brace_paths == ["outside_brace.ts", "src/brace_a.ts", "src/nested/brace_b.tsx"], fb_brace_paths
+
+    # 6b. src/**/*.{ts,tsx} via ripgrep & python-fallback
+    res_src_rg = await local_repo_mcp.search_code(str(repo), query="BRACE_NEEDLE", file_glob="src/**/*.{ts,tsx}")
+    assert res_src_rg["ok"] is True and res_src_rg["search_engine"] == "ripgrep"
+    assert sorted(r["path"] for r in res_src_rg["results"]) == ["src/brace_a.ts", "src/nested/brace_b.tsx"], res_src_rg
+
+    res_src_fb = _search_python_fallback_sync(
+        str(repo), str(repo), query="BRACE_NEEDLE", is_regex=False, file_glob="src/**/*.{ts,tsx}",
+        case_sensitive=True, context_lines=0, max_matches=20, max_matches_per_file=5, max_answer_chars=20000,
+    )
+    assert res_src_fb["ok"] is True
+    assert sorted(r["path"] for r in res_src_fb["results"]) == ["src/brace_a.ts", "src/nested/brace_b.tsx"], res_src_fb
+
+    # 6c. Single-file path short-circuit with brace glob (matching & non-matching)
+    res_single_hit = await local_repo_mcp.search_code(
+        str(repo), query="BRACE_NEEDLE", path="src/nested/brace_b.tsx", file_glob="src/**/*.{ts,tsx}",
+    )
+    assert res_single_hit["ok"] is True and res_single_hit["total_matches"] == 1
+    assert [r["path"] for r in res_single_hit["results"]] == ["src/nested/brace_b.tsx"]
+
+    res_single_miss = await local_repo_mcp.search_code(
+        str(repo), query="BRACE_NEEDLE", path="src/brace_c.py", file_glob="*.{ts,tsx}",
+    )
+    assert res_single_miss["ok"] is True and res_single_miss["total_matches"] == 0
+
+    # 6d. Malformed / abusive brace globs return invalid_arguments (never silently 0 hits)
+    bad_globs = [
+        "*.{ts,tsx",
+        "*.ts}",
+        "*.{ts,{js,jsx}}",
+        "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}",
+        "{!*.env,*.ts}",
+        "{-e,*.ts}",
+        "{,*.ts}",
+    ]
+    for bg in bad_globs:
+        r_bg = await local_repo_mcp.search_code(str(repo), query="BRACE_NEEDLE", file_glob=bg)
+        assert r_bg["ok"] is False and r_bg["error_code"] == "invalid_arguments", f"Expected invalid_arguments for {bg!r}, got {r_bg}"
+
+    # 6e. file_glob="*.{env,ts}" MUST still block .env and only return *.ts
+    res_env_ts = await local_repo_mcp.search_code(str(repo), query="BRACE_NEEDLE", file_glob="*.{env,ts}")
+    assert res_env_ts["ok"] is True
+    env_ts_paths = sorted(r["path"] for r in res_env_ts["results"])
+    assert ".env" not in env_ts_paths
+    assert env_ts_paths == ["outside_brace.ts", "src/brace_a.ts"], env_ts_paths
+    print("[PASS] 4. Search (ripgrep, file_glob + braces, max_matches_per_file, '-'-prefixed query, .github, long-line skip, fallback)")
 
 
 async def test_5_security_and_redaction(repo: Path, sibling_secret_dir: Path) -> None:
@@ -409,11 +475,19 @@ async def test_5_security_and_redaction(repo: Path, sibling_secret_dir: Path) ->
     )
     fake_aws = "AKIA" + "0123456789ABCDEF"
     fake_ghp = "ghp_" + "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wXy"
+    fake_gho = "gho_" + "zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE9dCb"
+    fake_gh_pat = "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop"
+    fake_xoxb = "xoxb-" + "1234567890-1234567890-abcdef123456"
+    fake_xoxp = "xoxp-" + "9876543210-9876543210-zyxwvu654321"
     fake_sk = "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
     secrets_ts = (
         f'export const PEM = `{fake_pem}`;\n'
         f'export const AWS_KEY = "{fake_aws}";\n'
         f'export const GH_PAT = "{fake_ghp}";\n'
+        f'export const GH_OAUTH = "{fake_gho}";\n'
+        f'export const GH_FINE_PAT = "{fake_gh_pat}";\n'
+        f'export const SLACK_BOT = "{fake_xoxb}";\n'
+        f'export const SLACK_USER = "{fake_xoxp}";\n'
         f'export const AI_KEY = "{fake_sk}";\n'
         f'export const SAFE_CLASS = "sk-skeleton-card-container";\n'
     )
@@ -474,21 +548,32 @@ async def test_5_security_and_redaction(repo: Path, sibling_secret_dir: Path) ->
     # Redaction in read_file_slices
     red_sl = await local_repo_mcp.read_file_slices(str(repo), slices=[{"path": "src/secrets_sample.ts"}])
     sl_txt = red_sl["slices"][0]["content"]
-    assert red_sl["redacted_secrets_count"] == 4, f"Expected 4 redactions, got {red_sl['redacted_secrets_count']}"
+    assert red_sl["redacted_secrets_count"] == 8, f"Expected 8 redactions, got {red_sl['redacted_secrets_count']}"
     assert "BEGIN RSA PRIVATE KEY" not in sl_txt
     assert "MIIEowIBAAKCAQEA" not in sl_txt
-    assert fake_aws not in sl_txt
-    assert fake_ghp not in sl_txt
-    assert fake_sk not in sl_txt
+    for tok in (fake_aws, fake_ghp, fake_gho, fake_gh_pat, fake_xoxb, fake_xoxp, fake_sk):
+        assert tok not in sl_txt, f"Token leaked in slice: {tok}"
     assert "[REDACTED_SECRET]" in sl_txt
     assert "sk-skeleton-card-container" in sl_txt, "False positive redaction on sk-skeleton-card-container!"
+
+    # Redaction in search_code (github_pat_, xoxb-, xoxp- + safe class preserved)
+    red_sr = await local_repo_mcp.search_code(str(repo), query="export const", path="src/secrets_sample.ts", max_matches_per_file=20)
+    assert red_sr["ok"] is True
+    sr_snip = red_sr["results"][0]["snippet"]
+    for tok in (fake_aws, fake_ghp, fake_gho, fake_gh_pat, fake_xoxb, fake_xoxp, fake_sk):
+        assert tok not in sr_snip, f"Token leaked in search_code: {tok}"
+    assert "[REDACTED_SECRET]" in sr_snip
+    assert "sk-skeleton-card-container" in sr_snip
 
     # Redaction in get_file_outline
     red_ol = await local_repo_mcp.get_file_outline(str(repo), paths=["src/secrets_sample.ts"])
     ol_txt = red_ol["outlines"][0]["skeleton"]
-    assert red_ol["redacted_secrets_count"] == 4, f"Expected 4 outline redactions, got {red_ol['redacted_secrets_count']}"
+    assert red_ol["redacted_secrets_count"] == 8, f"Expected 8 outline redactions, got {red_ol['redacted_secrets_count']}"
     assert "BEGIN RSA PRIVATE KEY" not in ol_txt
     assert fake_aws not in ol_txt
+    assert fake_gh_pat not in ol_txt
+    assert fake_xoxb not in ol_txt
+    assert fake_xoxp not in ol_txt
     assert "[REDACTED_SECRET]" in ol_txt
     assert "sk-skeleton-card-container" in ol_txt
     print("[PASS] 5. Security sandbox, sensitive file blocking (.env vs .env.example), secret redaction & false-positive check")
@@ -1086,15 +1171,30 @@ async def test_10_independent_audit_remediation_suite() -> None:
                 os.rmdir(j_nm)
 
         # [M-1] get_git_diff long line secret spanning col 1979..2023 redacted BEFORE truncation
+        # + modern tokens (github_pat_, xoxb-, xoxp-) redacted in diff without harming sk-skeleton-card-container
         long_base = "x" * 1960
         write_utf8_nobom(repo / "long_secret.ts", "export const a = 1;\n")
         run_git_init(repo, ["add", "long_secret.ts"])
         run_git_init(repo, ["commit", "-m", "add long_secret"])
-        write_utf8_nobom(repo / "long_secret.ts", f'export const s = "{long_base} sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 ' + "y" * 200 + '";\n')
+        diff_gh_pat = "github_pat_" + "11ABCDEFG0123456789_diffsecretabcdef"
+        diff_xoxb = "xoxb-" + "1111111111-2222222222-diffbotsecret"
+        diff_xoxp = "xoxp-" + "3333333333-4444444444-diffusrsecret"
+        write_utf8_nobom(
+            repo / "long_secret.ts",
+            f'export const s = "{long_base} sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 ' + "y" * 200 + '";\n'
+            f'export const p = "{diff_gh_pat}";\n'
+            f'export const b = "{diff_xoxb}";\n'
+            f'export const u = "{diff_xoxp}";\n'
+            f'export const safe = "sk-skeleton-card-container";\n',
+        )
         df_ls = await local_repo_mcp.get_git_diff(str(repo), file_paths=["long_secret.ts"])
         assert df_ls["ok"] is True
         assert "sk-proj-AbCd" not in df_ls["diff"], f"M-1 FAILED: partial secret leaked:\n{df_ls['diff'][-200:]}"
-        assert "[REDACTED_SECRET]" in df_ls["diff"] and df_ls["truncated_long_lines"] >= 1
+        assert diff_gh_pat not in df_ls["diff"], "github_pat_ leaked in get_git_diff!"
+        assert diff_xoxb not in df_ls["diff"], "xoxb- leaked in get_git_diff!"
+        assert diff_xoxp not in df_ls["diff"], "xoxp- leaked in get_git_diff!"
+        assert "sk-skeleton-card-container" in df_ls["diff"], "False positive redaction in get_git_diff!"
+        assert "[REDACTED_SECRET]" in df_ls["diff"] and df_ls["truncated_long_lines"] >= 1 and df_ls["redacted_secrets_count"] >= 4
 
         # [M-2] Tight budget (max_answer_chars=500) strictly enforced on long commits, high-escape diff, 5-file slices/outlines, long query search
         for i in range(20):
@@ -1259,6 +1359,20 @@ async def test_10_independent_audit_remediation_suite() -> None:
         write_utf8_nobom(clean_repo / "package-lock.json", '{"lockfileVersion": 3}\n')
         ch_lock = await local_repo_mcp.get_git_changes(str(clean_repo))
         assert ch_lock["summary"]["total_changed_files"] == 0, f"L-2 FAILED: untracked lockfile inflated total_changed_files: {ch_lock['summary']}"
+
+        # Verify 启动MCP.bat encoding (UTF-8 no BOM, CRLF, chcp 65001 >nul before first non-ASCII) & config.json relative path
+        bat_bytes = (ROOT_DIR / "启动MCP.bat").read_bytes()
+        assert not bat_bytes.startswith(b"\xef\xbb\xbf"), "启动MCP.bat must not have UTF-8 BOM"
+        bat_text = bat_bytes.decode("utf-8", errors="strict")
+        assert b"\r\n" in bat_bytes and b"\n" not in bat_bytes.replace(b"\r\n", b""), "启动MCP.bat must use CRLF line endings"
+        chcp_idx = bat_text.find("chcp 65001 >nul")
+        first_non_ascii_idx = next((i for i, ch in enumerate(bat_text) if ord(ch) > 127), -1)
+        assert chcp_idx != -1 and first_non_ascii_idx != -1 and chcp_idx < first_non_ascii_idx, (
+            f"chcp 65001 >nul ({chcp_idx}) must appear before first non-ASCII char ({first_non_ascii_idx})"
+        )
+
+        cfg_data = json.loads((ROOT_DIR / "config.json").read_text(encoding="utf-8"))
+        assert cfg_data["mcpServers"]["local-repo"]["args"] == ["./local_repo_mcp.py"], cfg_data
 
     print("[PASS] 10. Independent audit remediation suite (C-1, H-1..H-5, M-1..M-8, L-1..L-6)")
 
