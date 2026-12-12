@@ -60,9 +60,9 @@ projects.json（本机项目清单）+ 本地硬盘代码仓库
 
 | 文件 | 作用 | 说明 |
 | :--- | :--- | :--- |
-| `启动MCP.bat` | **Windows 一键启动入口** | 含快速编辑保护，启动 `mcp-superassistant-proxy`（GBK 编码，请勿用 UTF-8 覆盖保存） |
+| `启动MCP.bat` | **Windows 一键启动入口** | 含快速编辑保护，启动 `mcp-superassistant-proxy`（UTF-8 无 BOM + CRLF，依赖首部 `chcp 65001 >nul`） |
 | `disable-quickedit.ps1` | 关闭当前 cmd 窗口快速编辑模式 | 防止误选控制台文字导致代理输出阻塞卡死 |
-| `config.json` | 代理配置文件 | 配置 stdio MCP 启动命令，克隆到非 `D:\mcp` 目录时请同步修改 `args` 路径 |
+| `config.json` | 代理配置文件 | 配置 stdio MCP 启动命令（默认相对路径 `./local_repo_mcp.py`，从其他目录调用时改为绝对路径） |
 | `local_repo_mcp.py` | MCP 服务器主入口 | FastMCP 工具注册与并发调度 |
 | `mcp_review/` | 核心只读服务模块 | 路径沙箱、Git、AST 骨架、搜索、BFS 目录树与切片、工作区管理 |
 | `projects.example.json` | 项目清单模板 | 复制为 `projects.json` 后填写本机路径（`projects.json` 已被 `.gitignore` 忽略） |
@@ -76,7 +76,7 @@ projects.json（本机项目清单）+ 本地硬盘代码仓库
 ### 1. 环境准备
 
 - **Python 3.11+**
-- **Node.js**（含 `npx`，用于运行 `@srbhptl39/mcp-superassistant-proxy`）
+- **Node.js 20+**（含 `npx`，用于运行 `@srbhptl39/mcp-superassistant-proxy`；其底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto `globalThis.crypto`）
 - **Git**（需在 `PATH` 中可用）
 
 安装全部预编译 Python 依赖（强制仅使用预编译 Wheel，确保零本地编译）：
@@ -87,7 +87,7 @@ pip install --only-binary=:all: -r requirements.txt
 
 ### 2. 配置路径与项目清单
 
-1. 如仓库未放在 `D:\mcp`，请将 `config.json` 中的 `args` 修改为实际的 `local_repo_mcp.py` 绝对路径。
+1. `config.json` 默认使用相对路径 `"args": ["./local_repo_mcp.py"]`，通过 `启动MCP.bat`（内置 `cd /d "%~dp0"`）或在仓库根目录运行代理时开箱即用；若从其他工作目录以 `--config <绝对路径>/config.json` 启动，则需将 `args` 改为 `local_repo_mcp.py` 的绝对路径；Linux/macOS 若环境仅有 `python3`，可将 `command` 调整为 `"python3"`。
 2. 复制 `projects.example.json` 为 `projects.json`，填入常用项目别名与路径（或启动后直接在对话中调用 `add_project` 自动登记，实时生效无需重启）：
 
 ```json
@@ -209,3 +209,5 @@ python tests/verify_mcp.py
    - 修改 `projects.json`：每次调用实时读取，**无需重启**。
 5. **保留运行日志**
    - 可将 `启动MCP.bat` 的 `npx` 行末尾追加 `>> "%~dp0proxy.log" 2>&1`，并用 `Get-Content proxy.log -Tail 50 -Wait` 实时查看。
+6. **Node.js 18 下请求返回 `ReferenceError: crypto is not defined`**
+   - 底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto API（`globalThis.crypto`），请升级至 **Node.js 20+**；若需临时兼容 Node.js 18，可在启动前设置 `NODE_OPTIONS=--experimental-global-webcrypto`。

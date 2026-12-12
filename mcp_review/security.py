@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import os
 import re
 import stat
@@ -100,7 +101,9 @@ _PEM_BLOCK_PATTERN = re.compile(
 )
 _INLINE_SECRET_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{36}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{36}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"
     r"|(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9])sk-(?:proj|ant|live|test|svcacct)-[A-Za-z0-9_-]{20,}"
     r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9]{24,}"
@@ -751,17 +754,163 @@ def read_text_file_safe(validated: ValidatedPath) -> SafeFileContent:
     )
 
 
+MAX_GLOB_BRACE_EXPANSIONS = 32
+
+
+def _find_char_class_end(pattern: str, start: int, last_rbracket: int) -> int:
+    """
+    Find the closing ']' for a glob character class starting at pattern[start] == '['.
+    Supports leading negation ('!' or '^') and a literal ']' as the first class character.
+    Returns the index of the closing ']', or -1 if unclosed.
+    """
+    n = len(pattern)
+    j = start + 1
+    if j < n and pattern[j] in ("!", "^"):
+        j += 1
+    if j < n and pattern[j] == "]":
+        j += 1
+    if j > last_rbracket:
+        return -1
+    return pattern.find("]", j)
+
+
+def expand_glob_braces(glob_pattern: str, max_expansions: int = MAX_GLOB_BRACE_EXPANSIONS) -> list[str]:
+    """
+    Lexically expand single-level glob brace expressions (including Cartesian products of
+    multiple non-nested brace groups, e.g. '{src,lib}/**/*.{ts,tsx}').
+    Preserves literal braces/commas inside glob character classes '[...]'.
+    Raises ValueError on unclosed '{', stray '}', nested braces, exceeding max_expansions,
+    empty expanded sub-patterns, or sub-patterns starting with '!' or '-'.
+    """
+    if max_expansions < 1:
+        raise ValueError("max_expansions must be at least 1.")
+    if not glob_pattern:
+        raise ValueError("file_glob must not be empty.")
+
+    segments: list[list[str]] = []
+    literal_buf: list[str] = []
+    i = 0
+    n = len(glob_pattern)
+    last_rbracket = glob_pattern.rfind("]")
+    total_combinations = 1
+
+    while i < n:
+        ch = glob_pattern[i]
+        if ch == "[":
+            end = _find_char_class_end(glob_pattern, i, last_rbracket)
+            if end != -1:
+                literal_buf.append(glob_pattern[i : end + 1])
+                i = end + 1
+            else:
+                literal_buf.append(ch)
+                i += 1
+        elif ch == "{":
+            i += 1
+            options: list[str] = []
+            opt_buf: list[str] = []
+            closed = False
+            while i < n:
+                c = glob_pattern[i]
+                if c == "[":
+                    end = _find_char_class_end(glob_pattern, i, last_rbracket)
+                    if end != -1:
+                        opt_buf.append(glob_pattern[i : end + 1])
+                        i = end + 1
+                        continue
+                    opt_buf.append(c)
+                    i += 1
+                    continue
+                if c == "{":
+                    raise ValueError("Nested braces are not supported in file_glob.")
+                if c == "}":
+                    options.append("".join(opt_buf))
+                    closed = True
+                    i += 1
+                    break
+                if c == ",":
+                    options.append("".join(opt_buf))
+                    opt_buf.clear()
+                else:
+                    opt_buf.append(c)
+                i += 1
+            if not closed:
+                raise ValueError("Unclosed '{' in file_glob.")
+            if len(options) == 1:
+                literal_buf.append(options[0])
+            else:
+                total_combinations *= len(options)
+                if total_combinations > max_expansions:
+                    raise ValueError(
+                        f"file_glob brace expansion exceeds limit of {max_expansions} combinations."
+                    )
+                if literal_buf:
+                    segments.append(["".join(literal_buf)])
+                    literal_buf.clear()
+                segments.append(options)
+        elif ch == "}":
+            raise ValueError("Unmatched '}' in file_glob.")
+        else:
+            literal_buf.append(ch)
+            i += 1
+
+    if literal_buf:
+        segments.append(["".join(literal_buf)])
+
+    expanded: list[str] = [""]
+    for seg in segments:
+        expanded = [prefix + part for prefix in expanded for part in seg]
+
+    for sub in expanded:
+        if not sub:
+            raise ValueError("file_glob brace expansion produced an empty sub-pattern.")
+        if sub.startswith("!"):
+            raise ValueError(
+                "file_glob must be a positive glob pattern (expanded sub-pattern must not start with '!')."
+            )
+        if sub.startswith("-"):
+            raise ValueError("file_glob expanded sub-pattern must not start with '-'.")
+    return expanded
+
+
+@functools.lru_cache(maxsize=128)
+def _compile_glob_matcher(
+    glob_pattern: str,
+) -> tuple[tuple[str, ...], pathspec.PathSpec | None] | None:
+    """Compile a glob pattern into cached basename patterns and a merged gitignore PathSpec."""
+    try:
+        expanded = expand_glob_braces(glob_pattern)
+    except ValueError:
+        return None
+    base_pats: list[str] = []
+    path_rules: list[str] = []
+    for sub in expanded:
+        pat = sub.replace("\\", "/")
+        if "/" not in pat:
+            base_pats.append(pat)
+        else:
+            path_rules.append(f"\\{pat}" if pat.startswith("#") else pat)
+    spec = pathspec.PathSpec.from_lines("gitignore", path_rules) if path_rules else None
+    return (tuple(base_pats), spec)
+
+
 def matches_glob_pattern(rel_posix: str, glob_pattern: str) -> bool:
-    """Match a POSIX relative path against a user-supplied glob pattern (supports ** and basename)."""
+    """Match a POSIX relative path against a user-supplied glob pattern (supports **, basename, and braces)."""
     if not glob_pattern:
         return True
+    compiled = _compile_glob_matcher(glob_pattern)
+    if compiled is None:
+        return False
+    base_pats, spec = compiled
     norm = rel_posix.replace("\\", "/").lstrip("/")
-    pat = glob_pattern.replace("\\", "/")
-    if "/" not in pat:
+    if base_pats:
         base = norm.rsplit("/", 1)[-1]
-        return fnmatch.fnmatchcase(base, pat) or fnmatch.fnmatch(base.lower(), pat.lower())
-    spec = pathspec.PathSpec.from_lines("gitignore", [pat])
-    return spec.match_file(norm)
+        base_lower = base.lower()
+        for pat in base_pats:
+            if fnmatch.fnmatchcase(base, pat) or fnmatch.fnmatch(base_lower, pat.lower()):
+                return True
+    if spec is not None and spec.match_file(norm):
+        return True
+    return False
 
 
 def build_ripgrep_negative_globs() -> list[str]:

@@ -23,7 +23,7 @@ All future modifications by coding agents MUST preserve the invariants below.
 
 ### Bridge, Encoding & Workspace Preservation
 1. **Do NOT break the bridge layer**: Preserve `config.json`, `启动MCP.bat`, `disable-quickedit.ps1`, the `local-repo` MCP server name, stdio transport, and `projects.json` hot-reload workspace resolution (`add_project`, `list_projects`, `resolve_repo`).
-2. **File encodings**: `启动MCP.bat` MUST remain **GBK (ANSI)** (do not re-save as UTF-8 or Windows console Chinese output will garble). All `.py`, `.md`, `.json`, `.ps1`, and test fixture files MUST be **UTF-8 without BOM**.
+2. **File encodings**: `启动MCP.bat` MUST remain **UTF-8 without BOM + CRLF** (with `chcp 65001 >nul` placed before any non-ASCII character). All `.py`, `.md`, `.json`, `.ps1`, and test fixture files MUST be **UTF-8 without BOM**.
 3. **Zero native C++ compilation on Windows**: Never add dependencies requiring MSVC Build Tools or `node-gyp`. Keep `requirements.txt` installable with `pip install --only-binary=:all: -r requirements.txt`.
 
 ### Gemini / AI Studio Schema Compatibility & Concurrency
@@ -40,7 +40,7 @@ All future modifications by coding agents MUST preserve the invariants below.
    - Check BOTH link alias and resolved `vp.rel_posix` for symlinks and NTFS Junctions so in-repo junctions (`innocent_git -> .git`, `innocent_nm -> node_modules`) cannot bypass ignore/sensitive rules.
 9. **Dual-layer secret defense**:
    - Filename blocklist: Block `.env`, `.env.*` (allow `.env.example`, `.env.sample`, `.env.template`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*` across all 6 tools—including BOTH ends (`old_path` and `new_path`) of renames in `get_git_changes` and `get_git_diff`.
-   - Content redaction: Redact full-file multiline PEM private key blocks (including `PGP PRIVATE KEY BLOCK`) and high-confidence tokens (`AKIA...`, `ghp_...`, `AIza...`, `sk-(proj|ant|live|test|svcacct)-...`, `sk-...`) to `[REDACTED_SECRET]`.
+   - Content redaction: Redact full-file multiline PEM private key blocks (including `PGP PRIVATE KEY BLOCK`) and high-confidence tokens (`AKIA...`, `gh[pousr]_...`, `github_pat_...`, `xox[baprs]-...`, `AIza...`, `sk-(proj|ant|live|test|svcacct)-...`, `sk-...`) to `[REDACTED_SECRET]`.
    - Ordering rule: Always redact/mask PEM blocks **BEFORE** slicing (`read_file_slices`), context rendering (`search_code`), constant folding (`outline.py` via `mask_pem_preserving_lines`), or long-line truncation (`get_git_diff`). Never break non-secret identifiers like `sk-skeleton-card-container`.
    - Keep `projects.json` in `.gitignore` so personal local paths are never committed.
 

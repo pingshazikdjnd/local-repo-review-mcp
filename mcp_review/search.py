@@ -22,6 +22,7 @@ from .security import (
     build_ripgrep_negative_globs,
     clamp_max_answer_chars,
     count_redacted_placeholders,
+    expand_glob_braces,
     has_control_chars,
     is_sensitive_file,
     is_symlink_or_junction,
@@ -102,10 +103,16 @@ def _validate_file_glob(file_glob: str) -> tuple[str, str]:
     if has_control_chars(file_glob):
         return "", "file_glob contains illegal control characters."
     cleaned = file_glob.strip()
+    if not cleaned:
+        return "", ""
     if cleaned.startswith("-"):
         return "", "file_glob must not start with '-'."
     if cleaned.startswith("!"):
         return "", "file_glob must be a positive glob pattern (must not start with '!')."
+    try:
+        expand_glob_braces(cleaned)
+    except ValueError as exc:
+        return "", str(exc)
     return cleaned, ""
 
 
@@ -195,9 +202,11 @@ async def _search_with_ripgrep(
     if not is_regex:
         cmd.append("-F")
 
-    # Positive caller glob FIRST so forced negative exclusion globs ALWAYS win (last-match-wins in rg)
+    # Positive caller globs FIRST so forced negative exclusion globs ALWAYS win (last-match-wins in rg).
+    # Pass pre-expanded sub-globs so ripgrep, single-file short-circuit, and python-fallback share identical semantics.
     if file_glob:
-        cmd.extend(["--glob", file_glob])
+        for sub_glob in expand_glob_braces(file_glob):
+            cmd.extend(["--glob", sub_glob])
 
     # Exclude dirs/lockfiles/sensitive files via negative globs ONLY (case-insensitive --iglob on Windows)
     neg_flag = "--iglob" if os.name == "nt" else "--glob"
