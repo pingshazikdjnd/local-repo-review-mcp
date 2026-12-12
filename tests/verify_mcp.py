@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
 import local_repo_mcp
 from mcp_review.git_ops import resolve_git_executable
 from mcp_review.search import _search_python_fallback_sync
-from mcp_review.security import expand_glob_braces, redact_secrets
+from mcp_review.security import expand_glob_braces, matches_glob_pattern, redact_secrets
 
 FORBIDDEN_SCHEMA_KEYS = {"$ref", "oneOf", "anyOf", "allOf", "not"}
 
@@ -481,11 +481,29 @@ async def test_4_search_anti_flood_and_boundaries(repo: Path) -> None:
     assert res_empty_fb["ok"] is True and res_empty_fb["search_engine"] == "python-fallback"
     assert sorted(r["path"] for r in res_empty_fb["results"]) == ["file.test.ts", "file.ts"], res_empty_fb
 
-    # 6h. Character classes containing literal braces/commas
+    # 6h. Character classes containing literal braces/commas + O(N) unclosed '[' + last_rbracket edge cases
     assert expand_glob_braces("file[}]x.ts") == ["file[}]x.ts"]
     assert expand_glob_braces("file[]}]x.ts") == ["file[]}]x.ts"]
     assert expand_glob_braces("*.{ts,[a,b]}") == ["*.ts", "*.[a,b]"]
     assert expand_glob_braces("a[b.{ts,tsx}") == ["a[b.ts", "a[b.tsx"]
+    assert expand_glob_braces("[" * 50000) == ["[" * 50000]
+    assert expand_glob_braces("{" + "[" * 50000 + "}") == ["[" * 50000]
+    assert expand_glob_braces("file[!]") == ["file[!]"]
+    assert expand_glob_braces("file[!]]") == ["file[!]]"]
+    assert expand_glob_braces("[!{]a.{ts,tsx}") == ["[!{]a.ts", "[!{]a.tsx"]
+
+    # 6i. Cached merged PathSpec mixed semantics (basename + path + leading '#' escape)
+    assert matches_glob_pattern("a.ts", "{*.ts,src/**/*.tsx}") is True
+    assert matches_glob_pattern("nested/b.ts", "{*.ts,src/**/*.tsx}") is True
+    assert matches_glob_pattern("src/App.tsx", "{*.ts,src/**/*.tsx}") is True
+    assert matches_glob_pattern("src/deep/Comp.tsx", "{*.ts,src/**/*.tsx}") is True
+    assert matches_glob_pattern("App.tsx", "{*.ts,src/**/*.tsx}") is False
+    assert matches_glob_pattern("lib/App.tsx", "{*.ts,src/**/*.tsx}") is False
+    assert matches_glob_pattern("src/App.js", "{*.ts,src/**/*.tsx}") is False
+    assert matches_glob_pattern("#dir/a.ts", "{#dir,src}/*.ts") is True
+    assert matches_glob_pattern("src/b.ts", "{#dir,src}/*.ts") is True
+    assert matches_glob_pattern("other/a.ts", "{#dir,src}/*.ts") is False
+    assert matches_glob_pattern("#dir/a.tsx", "{#dir,src}/*.ts") is False
 
     write_utf8_nobom(repo / "file{x.ts", "export const CHAR_CLASS_NEEDLE = 1;\n")
     res_cc_rg = await local_repo_mcp.search_code(
@@ -651,6 +669,19 @@ async def test_5_security_and_redaction(repo: Path, sibling_secret_dir: Path) ->
     for tok in (fake_gh_pat, fake_xoxb, fake_xoxp):
         assert tok not in pref_sl_txt, f"Prefixed token leaked in read_file_slices: {tok}"
     assert "sk-skeleton-card-container" in pref_sl_txt
+
+    # Slack token trailing '_' redaction and zero false positive on short token
+    slack_suffix_src = (
+        f'export const S1 = "{fake_xoxb}_staging";\n'
+        f'export const S2 = "{fake_xoxp}_prod";\n'
+        f'export const S3 = "xoxb-short_staging";\n'
+    )
+    red_slack, red_slack_cnt = redact_secrets(slack_suffix_src)
+    assert red_slack_cnt == 2, f"Expected 2 trailing-underscore Slack redactions, got {red_slack_cnt}"
+    assert "[REDACTED_SECRET]_staging" in red_slack, red_slack
+    assert "[REDACTED_SECRET]_prod" in red_slack, red_slack
+    assert "xoxb-short_staging" in red_slack, red_slack
+    assert fake_xoxb not in red_slack and fake_xoxp not in red_slack
     print("[PASS] 5. Security sandbox, sensitive file blocking (.env vs .env.example), secret redaction & false-positive check")
 
 
