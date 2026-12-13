@@ -888,7 +888,46 @@ async def test_7_live_mcp_stdio_handshake() -> None:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-    print("[PASS] 7. Live stdio MCP server startup, initialize handshake, and wire inputSchema flatness verified")
+
+    stderr_bytes = await proc.stderr.read() if proc.stderr is not None else b""
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+    assert "LOCAL REPO MCP" in stderr_text, f"Custom startup banner missing from stderr: {stderr_text!r}"
+    assert "gofastmcp.com" not in stderr_text, f"FastMCP default banner should be disabled: {stderr_text!r}"
+
+    # Verify banner builder edge cases cleanly (pure ASCII/box-drawing, truncation, fallback, zero stdout leakage)
+    import io
+    from rich.console import Console as RichConsole
+    from mcp_review.banner import build_startup_banner
+
+    buf = io.StringIO()
+    test_console = RichConsole(file=buf, width=80, force_terminal=False, no_color=True)
+    sample_panel = build_startup_banner(
+        registry_data={
+            "projects": {f"proj_{i}": str(ROOT_DIR) for i in range(7)},
+            "roots": [str(ROOT_DIR), "X:/nonexistent_root_dir"],
+        },
+        rg_exe=None,
+        git_exe=None,
+        rg_checked=True,
+        git_checked=True,
+    )
+    test_console.print(sample_panel)
+    rendered = buf.getvalue()
+    assert "LOCAL REPO MCP" in rendered
+    assert "[FALLBACK]" in rendered and "[WARN]" in rendered and "[STRICT]" in rendered
+    assert "另有 2 个已登记项目" in rendered
+    assert "[ROOT]" in rendered
+    for forbidden_ch in ("\ufffd", "🖥", "🚀", "🎉"):
+        assert forbidden_ch not in rendered, f"Forbidden glyph {forbidden_ch!r} in banner"
+
+    err_buf = io.StringIO()
+    RichConsole(file=err_buf, width=80, force_terminal=False, no_color=True).print(
+        build_startup_banner(registry_error="bad json syntax", rg_exe="rg", git_exe="git", rg_checked=True, git_checked=True)
+    )
+    err_rendered = err_buf.getvalue()
+    assert "projects.json 读取异常" in err_rendered and "[OK]" in err_rendered
+
+    print("[PASS] 7. Live stdio MCP server startup, initialize handshake, custom stderr banner, and wire inputSchema flatness verified")
 
 
 async def test_8_adversarial_edge_cases() -> None:

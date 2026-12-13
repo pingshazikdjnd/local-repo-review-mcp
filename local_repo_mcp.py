@@ -9,6 +9,7 @@ from typing import Any
 from fastmcp import FastMCP
 from typing_extensions import NotRequired, TypedDict
 
+from mcp_review.banner import print_startup_banner
 from mcp_review.git_ops import get_git_changes_service, get_git_diff_service
 from mcp_review.outline import get_file_outline_service
 from mcp_review.search import search_code_service
@@ -358,4 +359,5 @@ async def read_file_slices(
 
 
 if __name__ == "__main__":
-    mcp.run()
+    print_startup_banner(server_name=mcp.name, tool_count=8)
+    mcp.run(show_banner=False)
