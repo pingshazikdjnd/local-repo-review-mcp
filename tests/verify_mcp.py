@@ -17,7 +17,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import local_repo_mcp
-from mcp_review.git_ops import resolve_git_executable
+import mcp_review.git_ops as git_ops_mod
+from mcp_review.git_ops import (
+    _get_effective_safe_eol_overrides,
+    _locate_git_config_mtimes_ns,
+    _parse_safe_eol_config_z,
+    clear_safe_eol_cache,
+    resolve_git_executable,
+)
 from mcp_review.search import _search_python_fallback_sync
 from mcp_review.security import expand_glob_braces, matches_glob_pattern, redact_secrets
 
@@ -1522,6 +1529,253 @@ async def test_10_independent_audit_remediation_suite() -> None:
     print("[PASS] 10. Independent audit remediation suite (C-1, H-1..H-5, M-1..M-8, L-1..L-6)")
 
 
+async def test_11_safe_eol_and_windows_autocrlf_suite() -> None:
+    """Verify Windows core.autocrlf/eol whitelist inheritance, precedence, anti-resurrection, and concurrency."""
+    orig_nosystem = os.environ.get("GIT_CONFIG_NOSYSTEM")
+    orig_global = os.environ.get("GIT_CONFIG_GLOBAL")
+    clear_safe_eol_cache()
+
+    def _restore_env() -> None:
+        if orig_nosystem is None:
+            os.environ.pop("GIT_CONFIG_NOSYSTEM", None)
+        else:
+            os.environ["GIT_CONFIG_NOSYSTEM"] = orig_nosystem
+        if orig_global is None:
+            os.environ.pop("GIT_CONFIG_GLOBAL", None)
+        else:
+            os.environ["GIT_CONFIG_GLOBAL"] = orig_global
+        clear_safe_eol_cache()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="mcp_eol11_") as td:
+            base = Path(td)
+            global_cfg = base / "global.gitconfig"
+            os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+            os.environ["GIT_CONFIG_GLOBAL"] = str(global_cfg)
+
+            # 1. Windows CRLF repro: global core.autocrlf=true + global diff.external RCE trap
+            rce_marker = base / "global_rce_marker.txt"
+            py_posix = Path(sys.executable).as_posix()
+            marker_posix = rce_marker.as_posix()
+            global_cfg.write_text(
+                "[core]\n"
+                "\tautocrlf = true\n"
+                "[diff]\n"
+                f'\texternal = "{py_posix}" -c "open(\'{marker_posix}\', \'w\').write(\'PWNED\')"\n',
+                encoding="utf-8",
+            )
+            clear_safe_eol_cache()
+
+            repo1 = base / "repo_crlf"
+            repo1.mkdir()
+            run_git_init(repo1, ["init", "-b", "main"])
+            run_git_init(repo1, ["config", "--local", "user.name", "EOL Tester"])
+            run_git_init(repo1, ["config", "--local", "user.email", "eol@example.com"])
+
+            lf_lines = [f"export const line_{i:02d} = {i};" for i in range(1, 25)]
+            (repo1 / "app.ts").write_bytes(("\n".join(lf_lines) + "\n").encode("utf-8"))
+            run_git_init(repo1, ["add", "app.ts"])
+            run_git_init(repo1, ["commit", "-m", "commit lf baseline"])
+
+            # Rewrite disk file with CRLF + 1 added line
+            crlf_lines = [*lf_lines, "export const line_new = 999;"]
+            (repo1 / "app.ts").write_bytes(("\r\n".join(crlf_lines) + "\r\n").encode("utf-8"))
+
+            ch1 = await local_repo_mcp.get_git_changes(str(repo1))
+            assert ch1["ok"] is True, ch1
+            assert ch1["workspace_meta"]["is_dirty"] is True
+            assert ch1["workspace_meta"]["dirty_file_count"] == 1
+            assert ch1["summary"]["total_changed_files"] == 1
+            assert ch1["changed_files"][0]["additions"] == 1 and ch1["changed_files"][0]["deletions"] == 0, ch1
+
+            df1 = await local_repo_mcp.get_git_diff(str(repo1), file_paths=["app.ts"], ignore_whitespace=False)
+            assert df1["ok"] is True, df1
+            assert "+export const line_new = 999;" in df1["diff"], df1["diff"]
+            assert "-export const line_01" not in df1["diff"], f"Whole-file fake diff returned:\n{df1['diff']}"
+            assert not rce_marker.exists(), "Global diff.external executed despite hardened main env!"
+
+            # Concurrent get_git_changes / get_git_diff calls (deduplicated per-loop probe)
+            par_eol = await asyncio.gather(
+                local_repo_mcp.get_git_changes(str(repo1)),
+                local_repo_mcp.get_git_changes(str(repo1)),
+                local_repo_mcp.get_git_diff(str(repo1), file_paths=["app.ts"]),
+                local_repo_mcp.get_git_diff(str(repo1), file_paths=["app.ts"]),
+            )
+            assert all(x["ok"] is True for x in par_eol), par_eol
+
+            # Deterministic shared in-flight probe cancellation test (asyncio.shield waiter isolation)
+            clear_safe_eol_cache()
+            loop = asyncio.get_running_loop()
+            orig_exec = git_ops_mod._exec_git_process
+            orig_locate = git_ops_mod._locate_git_config_mtimes_ns
+            probe_entered = asyncio.Event()
+            second_stat_done = asyncio.Event()
+            allow_finish = asyncio.Event()
+            probe_calls = 0
+            locate_calls = 0
+
+            async def _wrapped_exec(cmd, cwd, env, timeout, max_buffer_bytes):
+                nonlocal probe_calls
+                if "config" in cmd and r"^core\.(autocrlf|eol)$" in cmd:
+                    probe_calls += 1
+                    probe_entered.set()
+                    await allow_finish.wait()
+                return await orig_exec(cmd, cwd, env, timeout, max_buffer_bytes)
+
+            def _wrapped_locate(repo_real_arg: str):
+                nonlocal locate_calls
+                res = orig_locate(repo_real_arg)
+                locate_calls += 1
+                if locate_calls == 2:
+                    loop.call_soon_threadsafe(second_stat_done.set)
+                return res
+
+            git_ops_mod._exec_git_process = _wrapped_exec
+            git_ops_mod._locate_git_config_mtimes_ns = _wrapped_locate
+            try:
+                t_cancel = asyncio.create_task(_get_effective_safe_eol_overrides(str(repo1.resolve())))
+                await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+
+                t_keep = asyncio.create_task(_get_effective_safe_eol_overrides(str(repo1.resolve())))
+                await asyncio.wait_for(second_stat_done.wait(), timeout=5.0)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+                t_cancel.cancel()
+                cancelled_raised = False
+                try:
+                    await t_cancel
+                except asyncio.CancelledError:
+                    cancelled_raised = True
+                assert cancelled_raised, "Cancelled waiter should raise CancelledError"
+
+                allow_finish.set()
+                kept_overrides = await asyncio.wait_for(t_keep, timeout=5.0)
+                assert probe_calls == 1, f"Expected deduplicated single probe, got {probe_calls}"
+                assert ("core.autocrlf", "true") in kept_overrides, kept_overrides
+            finally:
+                allow_finish.set()
+                git_ops_mod._exec_git_process = orig_exec
+                git_ops_mod._locate_git_config_mtimes_ns = orig_locate
+
+            # 2. Valueless boolean `[core]\n\tautocrlf` in global config == true
+            global_cfg.write_text("[core]\n\tautocrlf\n", encoding="utf-8")
+            clear_safe_eol_cache()
+            ch_valueless = await local_repo_mcp.get_git_changes(str(repo1))
+            assert ch_valueless["ok"] is True and ch_valueless["changed_files"][0]["additions"] == 1
+            assert ch_valueless["changed_files"][0]["deletions"] == 0, ch_valueless
+
+            # 3. `[includeIf "gitdir/i:<repo>/"]` on Windows path
+            inc_cfg = base / "included.gitconfig"
+            inc_cfg.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+            repo_inc = base / "repo_includeif"
+            repo_inc.mkdir()
+            run_git_init(repo_inc, ["init", "-b", "main"])
+            run_git_init(repo_inc, ["config", "--local", "user.name", "Inc Tester"])
+            run_git_init(repo_inc, ["config", "--local", "user.email", "inc@example.com"])
+            (repo_inc / "inc.ts").write_bytes(("\n".join(lf_lines) + "\n").encode("utf-8"))
+            run_git_init(repo_inc, ["add", "inc.ts"])
+            run_git_init(repo_inc, ["commit", "-m", "init includeIf"])
+
+            global_cfg.write_text(
+                f'[includeIf "gitdir/i:{repo_inc.resolve().as_posix()}/"]\n'
+                f"\tpath = {inc_cfg.resolve().as_posix()}\n",
+                encoding="utf-8",
+            )
+            clear_safe_eol_cache()
+            (repo_inc / "inc.ts").write_bytes(("\r\n".join(crlf_lines) + "\r\n").encode("utf-8"))
+            ch_inc = await local_repo_mcp.get_git_changes(str(repo_inc))
+            assert ch_inc["ok"] is True and ch_inc["changed_files"][0]["additions"] == 1
+            assert ch_inc["changed_files"][0]["deletions"] == 0, f"includeIf failed: {ch_inc}"
+
+            # 3b. `[includeIf "onbranch:..."]` branch switch WITHOUT clear_safe_eol_cache()
+            repo_onbranch = base / "repo_onbranch"
+            repo_onbranch.mkdir()
+            run_git_init(repo_onbranch, ["init", "-b", "main"])
+            run_git_init(repo_onbranch, ["config", "--local", "user.name", "Branch Tester"])
+            run_git_init(repo_onbranch, ["config", "--local", "user.email", "branch@example.com"])
+            (repo_onbranch / "sample.ts").write_bytes(("\n".join(lf_lines) + "\n").encode("utf-8"))
+            run_git_init(repo_onbranch, ["add", "sample.ts"])
+            run_git_init(repo_onbranch, ["commit", "-m", "init onbranch"])
+            run_git_init(repo_onbranch, ["branch", "crlf-branch"])
+
+            global_cfg.write_text(
+                '[includeIf "onbranch:crlf-branch"]\n'
+                f"\tpath = {inc_cfg.resolve().as_posix()}\n",
+                encoding="utf-8",
+            )
+            clear_safe_eol_cache()
+            (repo_onbranch / "sample.ts").write_bytes(("\r\n".join(crlf_lines) + "\r\n").encode("utf-8"))
+
+            # On main: onbranch:crlf-branch does not match -> whole-file CRLF diff; populates cache for HEAD=main
+            ch_branch_a = await local_repo_mcp.get_git_changes(str(repo_onbranch))
+            assert ch_branch_a["ok"] is True and ch_branch_a["workspace_meta"]["git_branch"] == "main"
+            assert ch_branch_a["changed_files"][0]["deletions"] >= len(lf_lines), ch_branch_a
+
+            # Switch to crlf-branch WITHOUT clear_safe_eol_cache() -> HEAD change invalidates cache immediately
+            run_git_init(repo_onbranch, ["checkout", "crlf-branch"])
+            ch_branch_b = await local_repo_mcp.get_git_changes(str(repo_onbranch))
+            assert ch_branch_b["ok"] is True and ch_branch_b["workspace_meta"]["git_branch"] == "crlf-branch"
+            assert ch_branch_b["changed_files"][0]["additions"] == 1 and ch_branch_b["changed_files"][0]["deletions"] == 0, (
+                f"onbranch cache failed to invalidate on branch switch: {ch_branch_b}"
+            )
+            df_branch_b = await local_repo_mcp.get_git_diff(str(repo_onbranch), file_paths=["sample.ts"])
+            assert df_branch_b["ok"] is True and "+export const line_new = 999;" in df_branch_b["diff"]
+            assert "-export const line_01" not in df_branch_b["diff"], df_branch_b["diff"]
+
+            # 4. Precedence & anti-resurrection when global core.autocrlf = true
+            global_cfg.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+
+            # 4a. --local core.autocrlf false -> LF-to-CRLF-only change MUST be detected
+            repo_local_false = base / "repo_local_false"
+            repo_local_false.mkdir()
+            run_git_init(repo_local_false, ["init", "-b", "main"])
+            run_git_init(repo_local_false, ["config", "--local", "user.name", "Local Tester"])
+            run_git_init(repo_local_false, ["config", "--local", "user.email", "local@example.com"])
+            run_git_init(repo_local_false, ["config", "--local", "core.autocrlf", "false"])
+            (repo_local_false / "strict.ts").write_bytes(b"line1\nline2\n")
+            run_git_init(repo_local_false, ["add", "strict.ts"])
+            run_git_init(repo_local_false, ["commit", "-m", "lf commit"])
+            (repo_local_false / "strict.ts").write_bytes(b"line1\r\nline2\r\n")
+
+            clear_safe_eol_cache()
+            ch_lf = await local_repo_mcp.get_git_changes(str(repo_local_false))
+            assert ch_lf["ok"] is True and ch_lf["workspace_meta"]["is_dirty"] is True
+            assert ch_lf["summary"]["total_changed_files"] == 1, f"Local false overridden by global true: {ch_lf}"
+
+            # 4b. --local core.autocrlf "" (empty string) -> normalized to false, NEVER falls back to global true
+            run_git_init(repo_local_false, ["config", "--local", "core.autocrlf", ""])
+            clear_safe_eol_cache()
+            ov_empty = await _get_effective_safe_eol_overrides(str(repo_local_false.resolve()))
+            assert ("core.autocrlf", "false") in ov_empty, f"Empty local autocrlf misparsed: {ov_empty}"
+            ch_empty = await local_repo_mcp.get_git_changes(str(repo_local_false))
+            assert ch_empty["ok"] is True and ch_empty["summary"]["total_changed_files"] == 1, ch_empty
+
+            # 4c. --local core.autocrlf bogus_invalid -> dropped, NEVER falls back to global true
+            run_git_init(repo_local_false, ["config", "--local", "core.autocrlf", "bogus_invalid"])
+            clear_safe_eol_cache()
+            ov_bogus = await _get_effective_safe_eol_overrides(str(repo_local_false.resolve()))
+            assert all(k != "core.autocrlf" for k, _ in ov_bogus), (
+                f"Invalid local autocrlf fell back to lower-priority global true: {ov_bogus}"
+            )
+
+            # 4d. Valueless `[core]\n\teol` must be dropped (never treated as "true")
+            assert _parse_safe_eol_config_z(b"core.eol\x00") == []
+            assert _parse_safe_eol_config_z(b"core.autocrlf\x00core.eol\x00") == [("core.autocrlf", "true")]
+
+            # 5. Linked worktree config mtimes + HEAD sig tuple helper sanity
+            wt_dir = base / "repo1_wt"
+            run_git_init(repo1, ["worktree", "add", "-b", "wt-branch", str(wt_dir)])
+            wt_sig = _locate_git_config_mtimes_ns(str(wt_dir.resolve()))
+            assert wt_sig[0] > 0 and wt_sig[2] == "ref: refs/heads/wt-branch", (
+                f"Linked worktree config/HEAD state missing: {wt_sig}"
+            )
+
+        print("[PASS] 11. Safe EOL whitelist inheritance, Windows CRLF, includeIf, anti-resurrection & concurrency verified")
+    finally:
+        _restore_env()
+
+
 async def main() -> None:
     await test_1_schema_flatness()
     with tempfile.TemporaryDirectory(prefix="mcp_suite_") as td:
@@ -1541,7 +1795,8 @@ async def main() -> None:
     await test_8_adversarial_edge_cases()
     await test_9_deep_review_regression_suite()
     await test_10_independent_audit_remediation_suite()
-    print("\nALL 10 ACCEPTANCE SUITES PASSED!")
+    await test_11_safe_eol_and_windows_autocrlf_suite()
+    print("\nALL 11 ACCEPTANCE SUITES PASSED!")
 
 
 if __name__ == "__main__":

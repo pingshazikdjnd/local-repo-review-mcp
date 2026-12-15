@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import threading
+import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,8 +46,23 @@ MAX_COMMIT_LINE_CHARS = 120
 _GIT_EXE_CACHE: str | None = None
 _GIT_EXE_LOCK = threading.Lock()
 _FILTER_CACHE_LOCK = threading.Lock()
-# Cache key: (repo_real, git_config_mtime_ns) -> list[(key, val)]
-_FILTER_OVERRIDES_CACHE: dict[tuple[str, int], list[tuple[str, str]]] = {}
+# Cache key: (repo_real, (common_config_mtime_ns, worktree_config_mtime_ns, head_sig)) -> list[(key, val)]
+_FILTER_OVERRIDES_CACHE: dict[tuple[str, tuple[int, int, str]], list[tuple[str, str]]] = {}
+_SAFE_EOL_CACHE_TTL_SEC = 30.0
+_SAFE_EOL_CACHE_MAX_ENTRIES = 64
+_SAFE_EOL_CACHE_LOCK = threading.Lock()
+# Cache key: (repo_real, (common_config_mtime_ns, worktree_config_mtime_ns, head_sig), env_config_sig)
+_SAFE_EOL_CACHE: dict[
+    tuple[str, tuple[int, int, str], tuple[str | None, str | None, str | None]],
+    tuple[float, list[tuple[str, str]]],
+] = {}
+_SAFE_EOL_INFLIGHT: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[
+        tuple[str, tuple[int, int, str], tuple[str | None, str | None, str | None]],
+        asyncio.Task[list[tuple[str, str]]],
+    ],
+] = weakref.WeakKeyDictionary()
 _HUNK_HEADER_RE = re.compile(r"^(@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@)(.*)$")
 
 _DANGEROUS_GIT_ENV_VARS = frozenset({
@@ -128,21 +145,239 @@ def _build_safe_git_env(extra_overrides: list[tuple[str, str]] | None = None) ->
     return env
 
 
-def _locate_git_config_mtime_ns(repo_real: str) -> int:
-    """Best-effort mtime_ns of repo's .git/config (supporting .git file worktrees/submodules)."""
+def _build_safe_eol_probe_env() -> dict[str, str]:
+    """
+    Build isolated environment for read-only EOL config probing.
+    Strips dangerous Git override vars and GIT_CONFIG_COUNT/KEY_*/VALUE_*, while preserving
+    GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM / GIT_CONFIG_NOSYSTEM so native precedence works.
+    """
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if (ku := k.upper()) not in _DANGEROUS_GIT_ENV_VARS
+        and ku != "GIT_CONFIG_COUNT"
+        and not ku.startswith("GIT_CONFIG_KEY_")
+        and not ku.startswith("GIT_CONFIG_VALUE_")
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["LC_ALL"] = "C.UTF-8"
+    env["LANG"] = "C.UTF-8"
+    return env
+
+
+def _safe_stat_mtime_ns(path: str) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _read_git_head_sig(git_dir: str) -> str:
+    """Read first line of `git_dir/HEAD` (up to 256 bytes) so branch switches invalidate `[includeIf "onbranch:..."]` caches."""
+    try:
+        with open(os.path.join(git_dir, "HEAD"), "rb") as fh:
+            raw = fh.read(256)
+        lines = raw.splitlines()
+        return lines[0].decode("utf-8", errors="replace").strip() if lines else ""
+    except OSError:
+        return ""
+
+
+def _locate_git_config_mtimes_ns(repo_real: str) -> tuple[int, int, str]:
+    """
+    Return `(common_config_mtime_ns, worktree_config_mtime_ns, head_sig)` for normal repos,
+    submodules, and linked worktrees (supporting `.git` files with `gitdir:` and `commondir`).
+    """
     try:
         dot_git = os.path.join(repo_real, ".git")
-        git_dir = dot_git
         if os.path.isfile(dot_git):
             with open(dot_git, "r", encoding="utf-8", errors="replace") as fh:
                 first_line = fh.readline().strip()
-            if first_line.lower().startswith("gitdir:"):
-                raw_dir = first_line[7:].strip()
-                git_dir = raw_dir if os.path.isabs(raw_dir) else os.path.normpath(os.path.join(repo_real, raw_dir))
-        cfg = os.path.join(git_dir, "config")
-        return os.stat(cfg).st_mtime_ns
+            if not first_line.lower().startswith("gitdir:"):
+                return (0, 0, "")
+            raw_dir = first_line[7:].strip()
+            git_dir = raw_dir if os.path.isabs(raw_dir) else os.path.normpath(os.path.join(repo_real, raw_dir))
+            head_sig = _read_git_head_sig(git_dir)
+            commondir_file = os.path.join(git_dir, "commondir")
+            if os.path.isfile(commondir_file):
+                with open(commondir_file, "r", encoding="utf-8", errors="replace") as fh:
+                    raw_common = fh.readline().strip()
+                if not raw_common:
+                    return (0, 0, head_sig)
+                common_dir = (
+                    raw_common
+                    if os.path.isabs(raw_common)
+                    else os.path.normpath(os.path.join(git_dir, raw_common))
+                )
+                return (
+                    _safe_stat_mtime_ns(os.path.join(common_dir, "config")),
+                    _safe_stat_mtime_ns(os.path.join(git_dir, "config.worktree")),
+                    head_sig,
+                )
+            return (_safe_stat_mtime_ns(os.path.join(git_dir, "config")), 0, head_sig)
+
+        head_sig = _read_git_head_sig(dot_git)
+        return (
+            _safe_stat_mtime_ns(os.path.join(dot_git, "config")),
+            _safe_stat_mtime_ns(os.path.join(dot_git, "config.worktree")),
+            head_sig,
+        )
     except OSError:
-        return 0
+        return (0, 0, "")
+
+
+def clear_safe_eol_cache() -> None:
+    """Clear cached effective EOL overrides (primarily for isolated tests)."""
+    with _SAFE_EOL_CACHE_LOCK:
+        _SAFE_EOL_CACHE.clear()
+
+
+def _parse_safe_eol_config_z(stdout_bytes: bytes) -> list[tuple[str, str]]:
+    """
+    Two-phase NUL-delimited parser for `core.autocrlf` and `core.eol`:
+    Phase 1: let later scopes overwrite earlier ones on raw keys (no validation yet) so an
+             invalid/empty local override NEVER falls back to a shadowed global/system value.
+    Phase 2: strictly normalize and whitelist only the final winning value per key.
+    """
+    raw_winning: dict[str, str | None] = {}
+    for chunk in stdout_bytes.split(b"\x00"):
+        if not chunk:
+            continue
+        rec = chunk.decode("utf-8", errors="replace")
+        if "\n" in rec:
+            raw_k, raw_v = rec.split("\n", 1)
+            raw_winning[raw_k.lower()] = raw_v
+        else:
+            # Valueless key in git config (e.g. `[core]\n\tautocrlf`) has no `\n`
+            raw_winning[rec.lower()] = None
+
+    overrides: list[tuple[str, str]] = []
+    if "core.autocrlf" in raw_winning:
+        val = raw_winning["core.autocrlf"]
+        if val is None:
+            overrides.append(("core.autocrlf", "true"))
+        else:
+            s = val.strip().lower()
+            if s in ("", "false", "no", "off", "0"):
+                overrides.append(("core.autocrlf", "false"))
+            elif s in ("true", "yes", "on", "1"):
+                overrides.append(("core.autocrlf", "true"))
+            elif s == "input":
+                overrides.append(("core.autocrlf", "input"))
+
+    if "core.eol" in raw_winning:
+        val = raw_winning["core.eol"]
+        if val is not None:
+            s = val.strip().lower()
+            if s in ("lf", "crlf", "native"):
+                overrides.append(("core.eol", s))
+
+    return overrides
+
+
+async def _get_effective_safe_eol_overrides(repo_real: str) -> list[tuple[str, str]]:
+    """
+    Probe effective `core.autocrlf` / `core.eol` across system -> global -> include -> local -> worktree
+    using a hardened read-only subprocess, cached with 30s TTL and per-event-loop deduplication.
+    """
+    git_exe = resolve_git_executable()
+    if not git_exe:
+        return []
+
+    mtimes = await asyncio.to_thread(_locate_git_config_mtimes_ns, repo_real)
+    env_config_sig = (
+        os.environ.get("GIT_CONFIG_NOSYSTEM"),
+        os.environ.get("GIT_CONFIG_SYSTEM"),
+        os.environ.get("GIT_CONFIG_GLOBAL"),
+    )
+    cache_key = (repo_real, mtimes, env_config_sig)
+
+    now = time.monotonic()
+    with _SAFE_EOL_CACHE_LOCK:
+        entry = _SAFE_EOL_CACHE.get(cache_key)
+        if entry is not None:
+            expires_at, cached_val = entry
+            if now < expires_at:
+                return list(cached_val)
+            _SAFE_EOL_CACHE.pop(cache_key, None)
+
+    loop = asyncio.get_running_loop()
+
+    async def _probe_and_cache() -> list[tuple[str, str]]:
+        devnull = r"\\.\nul" if os.name == "nt" else os.devnull
+        cmd = [
+            git_exe,
+            "--no-pager",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={devnull}",
+            "-c",
+            "core.sshCommand=false",
+            "config",
+            "-z",
+            "--includes",
+            "--get-regexp",
+            r"^core\.(autocrlf|eol)$",
+        ]
+        res = await _exec_git_process(
+            cmd,
+            cwd=repo_real,
+            env=_build_safe_eol_probe_env(),
+            timeout=5.0,
+            max_buffer_bytes=1024 * 1024,
+        )
+        if res.timed_out or res.truncated_buffer or res.returncode not in (0, 1):
+            return []
+
+        parsed = _parse_safe_eol_config_z(res.stdout_bytes) if res.returncode == 0 else []
+        now_write = time.monotonic()
+        with _SAFE_EOL_CACHE_LOCK:
+            expired = [k for k, (exp, _) in _SAFE_EOL_CACHE.items() if now_write >= exp]
+            for k in expired:
+                _SAFE_EOL_CACHE.pop(k, None)
+            if len(_SAFE_EOL_CACHE) >= _SAFE_EOL_CACHE_MAX_ENTRIES:
+                oldest_key = next(iter(_SAFE_EOL_CACHE))
+                _SAFE_EOL_CACHE.pop(oldest_key, None)
+            _SAFE_EOL_CACHE[cache_key] = (now_write + _SAFE_EOL_CACHE_TTL_SEC, list(parsed))
+        return list(parsed)
+
+    with _SAFE_EOL_CACHE_LOCK:
+        now_recheck = time.monotonic()
+        entry = _SAFE_EOL_CACHE.get(cache_key)
+        if entry is not None:
+            expires_at, cached_val = entry
+            if now_recheck < expires_at:
+                return list(cached_val)
+            _SAFE_EOL_CACHE.pop(cache_key, None)
+
+        loop_inflight = _SAFE_EOL_INFLIGHT.get(loop)
+        if loop_inflight is None:
+            loop_inflight = {}
+            _SAFE_EOL_INFLIGHT[loop] = loop_inflight
+
+        task = loop_inflight.get(cache_key)
+        if task is None:
+            task = loop.create_task(_probe_and_cache())
+            loop_inflight[cache_key] = task
+
+            def _cleanup(done_task: asyncio.Task[list[tuple[str, str]]]) -> None:
+                if not done_task.cancelled():
+                    try:
+                        _ = done_task.exception()
+                    except BaseException:
+                        pass
+                with _SAFE_EOL_CACHE_LOCK:
+                    cur = _SAFE_EOL_INFLIGHT.get(loop)
+                    if cur is not None and cur.get(cache_key) is done_task:
+                        cur.pop(cache_key, None)
+
+            task.add_done_callback(_cleanup)
+
+    return list(await asyncio.shield(task))
 
 
 async def _get_repo_filter_overrides(repo_real: str) -> list[tuple[str, str]]:
@@ -151,9 +386,10 @@ async def _get_repo_filter_overrides(repo_real: str) -> list[tuple[str, str]]:
     and return GIT_CONFIG_* overrides neutralizing clean/smudge/process/required so
     `git status` and `git diff` can NEVER execute arbitrary filter commands.
     """
-    mtime_ns = await asyncio.to_thread(_locate_git_config_mtime_ns, repo_real)
-    cache_key = (repo_real, mtime_ns)
-    if mtime_ns > 0:
+    state_sig = await asyncio.to_thread(_locate_git_config_mtimes_ns, repo_real)
+    cache_key = (repo_real, state_sig)
+    has_config_mtime = state_sig[0] > 0 or state_sig[1] > 0
+    if has_config_mtime:
         with _FILTER_CACHE_LOCK:
             cached = _FILTER_OVERRIDES_CACHE.get(cache_key)
             if cached is not None:
@@ -185,7 +421,7 @@ async def _get_repo_filter_overrides(repo_real: str) -> list[tuple[str, str]]:
         overrides.append((f"filter.{drv}.process", ""))
         overrides.append((f"filter.{drv}.required", "false"))
 
-    if mtime_ns > 0:
+    if has_config_mtime:
         with _FILTER_CACHE_LOCK:
             if len(_FILTER_OVERRIDES_CACHE) > 64:
                 _FILTER_OVERRIDES_CACHE.clear()
@@ -207,44 +443,21 @@ class GitResult:
         return self.stdout_bytes.decode("utf-8", errors="replace")
 
 
-async def run_git_safe(
-    repo_real: str,
-    args: list[str],
-    *,
-    timeout: float = GIT_TIMEOUT_SEC,
-    max_buffer_bytes: int = GIT_MAX_BUFFER_BYTES,
-    _skip_filter_neutralization: bool = False,
+async def _exec_git_process(
+    cmd: list[str],
+    cwd: str,
+    env: dict[str, str],
+    timeout: float,
+    max_buffer_bytes: int,
 ) -> GitResult:
-    """Execute git asynchronously without shell, enforcing anti-RCE flags, timeout, and output cap."""
-    git_exe = resolve_git_executable()
-    if not git_exe:
-        return GitResult(
-            ok=False,
-            returncode=-1,
-            stdout_bytes=b"",
-            stderr="git executable not found on system.",
-        )
-
-    extra_overrides: list[tuple[str, str]] | None = None
-    subcmd = args[0].lower() if args else ""
-    if not _skip_filter_neutralization and subcmd not in ("config", "rev-parse", "symbolic-ref", "merge-base", "log"):
-        extra_overrides = await _get_repo_filter_overrides(repo_real)
-
-    cmd = [
-        git_exe,
-        "--literal-pathspecs",
-        "--no-pager",
-        "-c",
-        "core.quotepath=false",
-        *args,
-    ]
+    """Shared async subprocess runner with bounded stream capture and orphan cleanup on timeout/cancel."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,
-        cwd=repo_real,
+        cwd=cwd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=_build_safe_git_env(extra_overrides),
+        env=env,
     )
 
     stdout_chunks: list[bytes] = []
@@ -269,6 +482,17 @@ async def run_git_safe(
             elif target is stdout_chunks:
                 truncated_buffer = True
 
+    async def _kill_and_reap() -> None:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await proc.wait()
+        except BaseException:
+            pass
+
     try:
         await asyncio.wait_for(
             asyncio.gather(
@@ -279,14 +503,7 @@ async def run_git_safe(
             timeout=timeout,
         )
     except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        try:
-            await proc.wait()
-        except Exception:
-            pass
+        await _kill_and_reap()
         return GitResult(
             ok=False,
             returncode=-1,
@@ -295,6 +512,9 @@ async def run_git_safe(
             timed_out=True,
             truncated_buffer=truncated_buffer,
         )
+    except asyncio.CancelledError:
+        await _kill_and_reap()
+        raise
 
     rc = proc.returncode if proc.returncode is not None else -1
     stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
@@ -305,6 +525,52 @@ async def run_git_safe(
         stderr=stderr_text,
         timed_out=False,
         truncated_buffer=truncated_buffer,
+    )
+
+
+async def run_git_safe(
+    repo_real: str,
+    args: list[str],
+    *,
+    timeout: float = GIT_TIMEOUT_SEC,
+    max_buffer_bytes: int = GIT_MAX_BUFFER_BYTES,
+    _skip_filter_neutralization: bool = False,
+) -> GitResult:
+    """Execute git asynchronously without shell, enforcing anti-RCE flags, timeout, and output cap."""
+    git_exe = resolve_git_executable()
+    if not git_exe:
+        return GitResult(
+            ok=False,
+            returncode=-1,
+            stdout_bytes=b"",
+            stderr="git executable not found on system.",
+        )
+
+    extra_overrides: list[tuple[str, str]] | None = None
+    subcmd = args[0].lower() if args else ""
+    if not _skip_filter_neutralization and subcmd not in ("config", "rev-parse", "symbolic-ref", "merge-base", "log"):
+        filter_overrides, eol_overrides = await asyncio.gather(
+            _get_repo_filter_overrides(repo_real),
+            _get_effective_safe_eol_overrides(repo_real),
+        )
+        merged = [*filter_overrides, *eol_overrides]
+        if merged:
+            extra_overrides = merged
+
+    cmd = [
+        git_exe,
+        "--literal-pathspecs",
+        "--no-pager",
+        "-c",
+        "core.quotepath=false",
+        *args,
+    ]
+    return await _exec_git_process(
+        cmd,
+        cwd=repo_real,
+        env=_build_safe_git_env(extra_overrides),
+        timeout=timeout,
+        max_buffer_bytes=max_buffer_bytes,
     )
 
 
