@@ -17,6 +17,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import local_repo_mcp
+import mcp_review.git_ops as git_ops_mod
 from mcp_review.git_ops import (
     _get_effective_safe_eol_overrides,
     _locate_git_config_mtimes_ns,
@@ -1602,18 +1603,60 @@ async def test_11_safe_eol_and_windows_autocrlf_suite() -> None:
             )
             assert all(x["ok"] is True for x in par_eol), par_eol
 
-            # Cancelling one waiter on a shared in-flight probe must NOT cancel sibling waiters
+            # Deterministic shared in-flight probe cancellation test (asyncio.shield waiter isolation)
             clear_safe_eol_cache()
-            t_cancel = asyncio.create_task(_get_effective_safe_eol_overrides(str(repo1.resolve())))
-            t_keep = asyncio.create_task(_get_effective_safe_eol_overrides(str(repo1.resolve())))
-            await asyncio.sleep(0)
-            t_cancel.cancel()
+            loop = asyncio.get_running_loop()
+            orig_exec = git_ops_mod._exec_git_process
+            orig_locate = git_ops_mod._locate_git_config_mtimes_ns
+            probe_entered = asyncio.Event()
+            second_stat_done = asyncio.Event()
+            allow_finish = asyncio.Event()
+            probe_calls = 0
+            locate_calls = 0
+
+            async def _wrapped_exec(cmd, cwd, env, timeout, max_buffer_bytes):
+                nonlocal probe_calls
+                if "config" in cmd and r"^core\.(autocrlf|eol)$" in cmd:
+                    probe_calls += 1
+                    probe_entered.set()
+                    await allow_finish.wait()
+                return await orig_exec(cmd, cwd, env, timeout, max_buffer_bytes)
+
+            def _wrapped_locate(repo_real_arg: str):
+                nonlocal locate_calls
+                res = orig_locate(repo_real_arg)
+                locate_calls += 1
+                if locate_calls == 2:
+                    loop.call_soon_threadsafe(second_stat_done.set)
+                return res
+
+            git_ops_mod._exec_git_process = _wrapped_exec
+            git_ops_mod._locate_git_config_mtimes_ns = _wrapped_locate
             try:
-                await t_cancel
-            except asyncio.CancelledError:
-                pass
-            kept_overrides = await t_keep
-            assert ("core.autocrlf", "true") in kept_overrides, kept_overrides
+                t_cancel = asyncio.create_task(_get_effective_safe_eol_overrides(str(repo1.resolve())))
+                await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+
+                t_keep = asyncio.create_task(_get_effective_safe_eol_overrides(str(repo1.resolve())))
+                await asyncio.wait_for(second_stat_done.wait(), timeout=5.0)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+                t_cancel.cancel()
+                cancelled_raised = False
+                try:
+                    await t_cancel
+                except asyncio.CancelledError:
+                    cancelled_raised = True
+                assert cancelled_raised, "Cancelled waiter should raise CancelledError"
+
+                allow_finish.set()
+                kept_overrides = await asyncio.wait_for(t_keep, timeout=5.0)
+                assert probe_calls == 1, f"Expected deduplicated single probe, got {probe_calls}"
+                assert ("core.autocrlf", "true") in kept_overrides, kept_overrides
+            finally:
+                allow_finish.set()
+                git_ops_mod._exec_git_process = orig_exec
+                git_ops_mod._locate_git_config_mtimes_ns = orig_locate
 
             # 2. Valueless boolean `[core]\n\tautocrlf` in global config == true
             global_cfg.write_text("[core]\n\tautocrlf\n", encoding="utf-8")
@@ -1644,6 +1687,41 @@ async def test_11_safe_eol_and_windows_autocrlf_suite() -> None:
             ch_inc = await local_repo_mcp.get_git_changes(str(repo_inc))
             assert ch_inc["ok"] is True and ch_inc["changed_files"][0]["additions"] == 1
             assert ch_inc["changed_files"][0]["deletions"] == 0, f"includeIf failed: {ch_inc}"
+
+            # 3b. `[includeIf "onbranch:..."]` branch switch WITHOUT clear_safe_eol_cache()
+            repo_onbranch = base / "repo_onbranch"
+            repo_onbranch.mkdir()
+            run_git_init(repo_onbranch, ["init", "-b", "main"])
+            run_git_init(repo_onbranch, ["config", "--local", "user.name", "Branch Tester"])
+            run_git_init(repo_onbranch, ["config", "--local", "user.email", "branch@example.com"])
+            (repo_onbranch / "sample.ts").write_bytes(("\n".join(lf_lines) + "\n").encode("utf-8"))
+            run_git_init(repo_onbranch, ["add", "sample.ts"])
+            run_git_init(repo_onbranch, ["commit", "-m", "init onbranch"])
+            run_git_init(repo_onbranch, ["branch", "crlf-branch"])
+
+            global_cfg.write_text(
+                '[includeIf "onbranch:crlf-branch"]\n'
+                f"\tpath = {inc_cfg.resolve().as_posix()}\n",
+                encoding="utf-8",
+            )
+            clear_safe_eol_cache()
+            (repo_onbranch / "sample.ts").write_bytes(("\r\n".join(crlf_lines) + "\r\n").encode("utf-8"))
+
+            # On main: onbranch:crlf-branch does not match -> whole-file CRLF diff; populates cache for HEAD=main
+            ch_branch_a = await local_repo_mcp.get_git_changes(str(repo_onbranch))
+            assert ch_branch_a["ok"] is True and ch_branch_a["workspace_meta"]["git_branch"] == "main"
+            assert ch_branch_a["changed_files"][0]["deletions"] >= len(lf_lines), ch_branch_a
+
+            # Switch to crlf-branch WITHOUT clear_safe_eol_cache() -> HEAD change invalidates cache immediately
+            run_git_init(repo_onbranch, ["checkout", "crlf-branch"])
+            ch_branch_b = await local_repo_mcp.get_git_changes(str(repo_onbranch))
+            assert ch_branch_b["ok"] is True and ch_branch_b["workspace_meta"]["git_branch"] == "crlf-branch"
+            assert ch_branch_b["changed_files"][0]["additions"] == 1 and ch_branch_b["changed_files"][0]["deletions"] == 0, (
+                f"onbranch cache failed to invalidate on branch switch: {ch_branch_b}"
+            )
+            df_branch_b = await local_repo_mcp.get_git_diff(str(repo_onbranch), file_paths=["sample.ts"])
+            assert df_branch_b["ok"] is True and "+export const line_new = 999;" in df_branch_b["diff"]
+            assert "-export const line_01" not in df_branch_b["diff"], df_branch_b["diff"]
 
             # 4. Precedence & anti-resurrection when global core.autocrlf = true
             global_cfg.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
@@ -1685,11 +1763,13 @@ async def test_11_safe_eol_and_windows_autocrlf_suite() -> None:
             assert _parse_safe_eol_config_z(b"core.eol\x00") == []
             assert _parse_safe_eol_config_z(b"core.autocrlf\x00core.eol\x00") == [("core.autocrlf", "true")]
 
-            # 5. Linked worktree config mtimes tuple helper sanity
+            # 5. Linked worktree config mtimes + HEAD sig tuple helper sanity
             wt_dir = base / "repo1_wt"
             run_git_init(repo1, ["worktree", "add", "-b", "wt-branch", str(wt_dir)])
-            wt_mtimes = _locate_git_config_mtimes_ns(str(wt_dir.resolve()))
-            assert wt_mtimes[0] > 0, f"Linked worktree common config mtime missing: {wt_mtimes}"
+            wt_sig = _locate_git_config_mtimes_ns(str(wt_dir.resolve()))
+            assert wt_sig[0] > 0 and wt_sig[2] == "ref: refs/heads/wt-branch", (
+                f"Linked worktree config/HEAD state missing: {wt_sig}"
+            )
 
         print("[PASS] 11. Safe EOL whitelist inheritance, Windows CRLF, includeIf, anti-resurrection & concurrency verified")
     finally:

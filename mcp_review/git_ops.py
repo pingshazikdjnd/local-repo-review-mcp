@@ -46,20 +46,20 @@ MAX_COMMIT_LINE_CHARS = 120
 _GIT_EXE_CACHE: str | None = None
 _GIT_EXE_LOCK = threading.Lock()
 _FILTER_CACHE_LOCK = threading.Lock()
-# Cache key: (repo_real, (common_config_mtime_ns, worktree_config_mtime_ns)) -> list[(key, val)]
-_FILTER_OVERRIDES_CACHE: dict[tuple[str, tuple[int, int]], list[tuple[str, str]]] = {}
+# Cache key: (repo_real, (common_config_mtime_ns, worktree_config_mtime_ns, head_sig)) -> list[(key, val)]
+_FILTER_OVERRIDES_CACHE: dict[tuple[str, tuple[int, int, str]], list[tuple[str, str]]] = {}
 _SAFE_EOL_CACHE_TTL_SEC = 30.0
 _SAFE_EOL_CACHE_MAX_ENTRIES = 64
 _SAFE_EOL_CACHE_LOCK = threading.Lock()
-# Cache key: (repo_real, (common_config_mtime_ns, worktree_config_mtime_ns), env_config_sig)
+# Cache key: (repo_real, (common_config_mtime_ns, worktree_config_mtime_ns, head_sig), env_config_sig)
 _SAFE_EOL_CACHE: dict[
-    tuple[str, tuple[int, int], tuple[str | None, str | None, str | None]],
+    tuple[str, tuple[int, int, str], tuple[str | None, str | None, str | None]],
     tuple[float, list[tuple[str, str]]],
 ] = {}
 _SAFE_EOL_INFLIGHT: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop,
     dict[
-        tuple[str, tuple[int, int], tuple[str | None, str | None, str | None]],
+        tuple[str, tuple[int, int, str], tuple[str | None, str | None, str | None]],
         asyncio.Task[list[tuple[str, str]]],
     ],
 ] = weakref.WeakKeyDictionary()
@@ -173,9 +173,20 @@ def _safe_stat_mtime_ns(path: str) -> int:
         return 0
 
 
-def _locate_git_config_mtimes_ns(repo_real: str) -> tuple[int, int]:
+def _read_git_head_sig(git_dir: str) -> str:
+    """Read first line of `git_dir/HEAD` (up to 256 bytes) so branch switches invalidate `[includeIf "onbranch:..."]` caches."""
+    try:
+        with open(os.path.join(git_dir, "HEAD"), "rb") as fh:
+            raw = fh.read(256)
+        lines = raw.splitlines()
+        return lines[0].decode("utf-8", errors="replace").strip() if lines else ""
+    except OSError:
+        return ""
+
+
+def _locate_git_config_mtimes_ns(repo_real: str) -> tuple[int, int, str]:
     """
-    Return `(common_config_mtime_ns, worktree_config_mtime_ns)` for normal repos,
+    Return `(common_config_mtime_ns, worktree_config_mtime_ns, head_sig)` for normal repos,
     submodules, and linked worktrees (supporting `.git` files with `gitdir:` and `commondir`).
     """
     try:
@@ -184,15 +195,16 @@ def _locate_git_config_mtimes_ns(repo_real: str) -> tuple[int, int]:
             with open(dot_git, "r", encoding="utf-8", errors="replace") as fh:
                 first_line = fh.readline().strip()
             if not first_line.lower().startswith("gitdir:"):
-                return (0, 0)
+                return (0, 0, "")
             raw_dir = first_line[7:].strip()
             git_dir = raw_dir if os.path.isabs(raw_dir) else os.path.normpath(os.path.join(repo_real, raw_dir))
+            head_sig = _read_git_head_sig(git_dir)
             commondir_file = os.path.join(git_dir, "commondir")
             if os.path.isfile(commondir_file):
                 with open(commondir_file, "r", encoding="utf-8", errors="replace") as fh:
                     raw_common = fh.readline().strip()
                 if not raw_common:
-                    return (0, 0)
+                    return (0, 0, head_sig)
                 common_dir = (
                     raw_common
                     if os.path.isabs(raw_common)
@@ -201,15 +213,18 @@ def _locate_git_config_mtimes_ns(repo_real: str) -> tuple[int, int]:
                 return (
                     _safe_stat_mtime_ns(os.path.join(common_dir, "config")),
                     _safe_stat_mtime_ns(os.path.join(git_dir, "config.worktree")),
+                    head_sig,
                 )
-            return (_safe_stat_mtime_ns(os.path.join(git_dir, "config")), 0)
+            return (_safe_stat_mtime_ns(os.path.join(git_dir, "config")), 0, head_sig)
 
+        head_sig = _read_git_head_sig(dot_git)
         return (
             _safe_stat_mtime_ns(os.path.join(dot_git, "config")),
             _safe_stat_mtime_ns(os.path.join(dot_git, "config.worktree")),
+            head_sig,
         )
     except OSError:
-        return (0, 0)
+        return (0, 0, "")
 
 
 def clear_safe_eol_cache() -> None:
@@ -371,9 +386,10 @@ async def _get_repo_filter_overrides(repo_real: str) -> list[tuple[str, str]]:
     and return GIT_CONFIG_* overrides neutralizing clean/smudge/process/required so
     `git status` and `git diff` can NEVER execute arbitrary filter commands.
     """
-    mtimes = await asyncio.to_thread(_locate_git_config_mtimes_ns, repo_real)
-    cache_key = (repo_real, mtimes)
-    if mtimes != (0, 0):
+    state_sig = await asyncio.to_thread(_locate_git_config_mtimes_ns, repo_real)
+    cache_key = (repo_real, state_sig)
+    has_config_mtime = state_sig[0] > 0 or state_sig[1] > 0
+    if has_config_mtime:
         with _FILTER_CACHE_LOCK:
             cached = _FILTER_OVERRIDES_CACHE.get(cache_key)
             if cached is not None:
@@ -405,7 +421,7 @@ async def _get_repo_filter_overrides(repo_real: str) -> list[tuple[str, str]]:
         overrides.append((f"filter.{drv}.process", ""))
         overrides.append((f"filter.{drv}.required", "false"))
 
-    if mtimes != (0, 0):
+    if has_config_mtime:
         with _FILTER_CACHE_LOCK:
             if len(_FILTER_OVERRIDES_CACHE) > 64:
                 _FILTER_OVERRIDES_CACHE.clear()
