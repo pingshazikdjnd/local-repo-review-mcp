@@ -1523,6 +1523,12 @@ async def test_10_independent_audit_remediation_suite() -> None:
             f"chcp 65001 >nul ({chcp_idx}) must appear before first non-ASCII char ({first_non_ascii_idx})"
         )
         assert "where uv >nul 2>nul" in bat_text, "启动MCP.bat must check uv availability"
+        cfg_check_idx = bat_text.find('if not exist "config.json"')
+        findstr_uv_idx = bat_text.find("findstr /R /I")
+        where_uv_idx = bat_text.find("where uv >nul 2>nul")
+        assert 0 <= cfg_check_idx < findstr_uv_idx < where_uv_idx, (
+            "启动MCP.bat must check config.json existence and guard uv check behind config.json command inspection"
+        )
 
         cfg_data = json.loads((ROOT_DIR / "config.json").read_text(encoding="utf-8"))
         srv_cfg = cfg_data["mcpServers"]["local-repo"]

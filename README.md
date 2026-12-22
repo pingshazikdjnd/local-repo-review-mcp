@@ -88,7 +88,7 @@ projects.json（本机项目清单）+ 本地硬盘代码仓库
 uv sync --frozen
 ```
 
-> 若暂未安装 `uv`，也可使用 `pip` 兜底安装预编译 Wheel，并将 `config.json` 的 `command` / `args` 改回直接调用 `python`：
+> 若暂未安装 `uv`，也可使用 `pip` 兜底安装预编译 Wheel，并将 `config.json` 的 `command` / `args` 改回直接调用 `python`（`启动MCP.bat` 仅在 `config.json` 配置 `uv` 时才校验 `uv`，改回 `python` 后仍可直接双击启动）：
 >
 > ```powershell
 > pip install --only-binary=:all: -r requirements.txt

@@ -15,7 +15,7 @@ All future modifications by coding agents MUST preserve the invariants below.
 - **`mcp_review/outline.py`**: Precompiled Tree-sitter AST contract skeleton extractor (`typescript`, `tsx`, `javascript`, `python`, `rust`), tiered degradation (`>6000` chars per file), `regex-fallback`, and bounded LRU cache (100 entries / 300s TTL keyed by `(real_path, mtime_ns, size, include_imports)`).
 - **`mcp_review/search.py`**: Streaming `ripgrep` search (`_read_bounded_line` immune to asyncio's 64KB line limit) with 5s timeout + clean child termination, anti-flood `max_matches_per_file`, and pure-Python fallback sharing `RepoIgnoreMatcher`.
 - **`mcp_review/tree_and_slices.py`**: Strict breadth-first (BFS) `get_repo_tree` and batch `read_file_slices` with 1-based closed line intervals and item-boundary `omitted_items`.
-- **`tests/verify_mcp.py`**: 10-suite end-to-end acceptance and security regression suite.
+- **`tests/verify_mcp.py`**: 11-suite end-to-end acceptance and security regression suite.
 
 ---
 

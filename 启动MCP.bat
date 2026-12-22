@@ -16,20 +16,24 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-where uv >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [错误] 未检测到 uv，请先安装 uv（https://docs.astral.sh/uv/）！
-    echo.
-    pause
-    exit /b 1
-)
-
 if not exist "config.json" (
     echo [错误] 当前目录下找不到 config.json！
     echo 请确保此脚本与 config.json 放在同一个文件夹内。
     echo.
     pause
     exit /b 1
+)
+
+:: 仅当 config.json 使用 uv 启动时才校验 uv（pip 兜底用户改回 python 后仍可直接双击启动）
+findstr /R /I /C:"\"command\" *: *\"uv\"" /C:"\"command\" *: *\"uv\.exe\"" "config.json" >nul 2>nul
+if not errorlevel 1 (
+    where uv >nul 2>nul
+    if errorlevel 1 (
+        echo [错误] config.json 配置了 uv 启动，但未检测到 uv，请先安装 uv（https://docs.astral.sh/uv/）！
+        echo.
+        pause
+        exit /b 1
+    )
 )
 
 echo ==================================================
