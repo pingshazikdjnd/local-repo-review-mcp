@@ -23,7 +23,7 @@
 网页端大模型（Google AI Studio 等 + MCP SuperAssistant 浏览器插件）
       │  Streamable HTTP: http://localhost:3006/mcp
       ▼
-mcp-superassistant-proxy（Node.js，由 npx 启动）
+mcp-superassistant-proxy（Node.js，由 pnpm dlx 启动）
       │  MCP stdio (JSON-RPC)
       ▼
 local_repo_mcp.py（Python / FastMCP）
@@ -62,12 +62,14 @@ projects.json（本机项目清单）+ 本地硬盘代码仓库
 | :--- | :--- | :--- |
 | `启动MCP.bat` | **Windows 一键启动入口** | 含快速编辑保护，启动 `mcp-superassistant-proxy`（UTF-8 无 BOM + CRLF，依赖首部 `chcp 65001 >nul`） |
 | `disable-quickedit.ps1` | 关闭当前 cmd 窗口快速编辑模式 | 防止误选控制台文字导致代理输出阻塞卡死 |
-| `config.json` | 代理配置文件 | 配置 stdio MCP 启动命令（默认相对路径 `./local_repo_mcp.py`，从其他目录调用时改为绝对路径） |
+| `config.json` | 代理配置文件 | 配置 stdio MCP 启动命令（默认 `uv run --frozen python ./local_repo_mcp.py`，从其他目录调用时改为绝对路径） |
 | `local_repo_mcp.py` | MCP 服务器主入口 | FastMCP 工具注册与并发调度 |
 | `mcp_review/` | 核心只读服务模块 | 路径沙箱、Git、AST 骨架、搜索、BFS 目录树与切片、工作区管理 |
 | `projects.example.json` | 项目清单模板 | 复制为 `projects.json` 后填写本机路径（`projects.json` 已被 `.gitignore` 忽略） |
-| `requirements.txt` | Python 预编译依赖清单 | 零本地 C++ 编译 |
-| `tests/verify_mcp.py` | 10 组端到端自动化验收测试 | 覆盖扁平 Schema、三栈 AST、安全沙箱、密钥脱敏、Git 全语义与防 RCE |
+| `pyproject.toml` | Python 项目与 `uv` 配置 | 声明依赖、`requires-python >= 3.11` 及 `[tool.uv] no-build = true` 零编译约束 |
+| `uv.lock` | `uv` 跨平台锁文件 | 锁定全部预编译 Wheel 版本，确保开箱可复现 |
+| `requirements.txt` | `pip` 兜底依赖清单 | 与 `pyproject.toml` 同步，供未使用 `uv` 的环境兜底安装（零本地 C++ 编译） |
+| `tests/verify_mcp.py` | 11 组端到端自动化验收测试 | 覆盖扁平 Schema、三栈 AST、安全沙箱、密钥脱敏、Git 全语义与防 RCE、Windows EOL 继承 |
 
 ---
 
@@ -75,19 +77,26 @@ projects.json（本机项目清单）+ 本地硬盘代码仓库
 
 ### 1. 环境准备
 
-- **Python 3.11+**
-- **Node.js 20+**（含 `npx`，用于运行 `@srbhptl39/mcp-superassistant-proxy`；其底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto `globalThis.crypto`）
+- **[uv](https://docs.astral.sh/uv/)**（推荐，用于自动管理隔离 `.venv` 与锁定依赖）
+- **Python 3.11+**（使用 `uv` 时可自动探测或按需安装）
+- **Node.js 20+** 与 **pnpm**（`启动MCP.bat` 通过 `pnpm dlx` 运行 `@srbhptl39/mcp-superassistant-proxy`；其底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto `globalThis.crypto`）
 - **Git**（需在 `PATH` 中可用）
 
-安装全部预编译 Python 依赖（强制仅使用预编译 Wheel，确保零本地编译）：
+推荐使用 `uv` 一键同步锁定的预编译依赖并创建 `.venv`（`pyproject.toml` 已配置 `no-build = true`，确保零本地 C++ 编译）：
 
 ```powershell
-pip install --only-binary=:all: -r requirements.txt
+uv sync --frozen
 ```
+
+> 若暂未安装 `uv`，也可使用 `pip` 兜底安装预编译 Wheel，并将 `config.json` 的 `command` / `args` 改回直接调用 `python`：
+>
+> ```powershell
+> pip install --only-binary=:all: -r requirements.txt
+> ```
 
 ### 2. 配置路径与项目清单
 
-1. `config.json` 默认使用相对路径 `"args": ["./local_repo_mcp.py"]`，通过 `启动MCP.bat`（内置 `cd /d "%~dp0"`）或在仓库根目录运行代理时开箱即用；若从其他工作目录以 `--config <绝对路径>/config.json` 启动，则需将 `args` 改为 `local_repo_mcp.py` 的绝对路径；Linux/macOS 若环境仅有 `python3`，可将 `command` 调整为 `"python3"`。
+1. `config.json` 默认使用 `"command": "uv"` 与 `"args": ["run", "--frozen", "python", "./local_repo_mcp.py"]`，通过 `启动MCP.bat`（内置 `cd /d "%~dp0"`）或在仓库根目录运行代理时开箱即用；若从其他工作目录以 `--config <绝对路径>/config.json` 启动，可将 `args` 改为 `["run", "--project", "<绝对路径>", "--frozen", "python", "<绝对路径>/local_repo_mcp.py"]`；若不使用 `uv`，也可改为直接调用 `python`（或 Linux/macOS 下的 `python3`）配合 `local_repo_mcp.py` 路径。
 2. 复制 `projects.example.json` 为 `projects.json`，填入常用项目别名与路径（或启动后直接在对话中调用 `add_project` 自动登记，实时生效无需重启）：
 
 ```json
@@ -105,7 +114,7 @@ pip install --only-binary=:all: -r requirements.txt
 
 双击运行 **`启动MCP.bat`**，等待窗口打印监听日志（默认监听 `http://localhost:3006/mcp`）。
 
-- 在浏览器插件 **MCP SuperAssistant** 中配置 Streamable HTTP 端点：`http://localhost:3006/mcp`（**优先使用 `localhost`**，因代理默认绑定 IPv6 回环 `::1`；如需 IPv4 请在 `启动MCP.bat` 的 `npx` 行尾加 `--host 127.0.0.1`）。
+- 在浏览器插件 **MCP SuperAssistant** 中配置 Streamable HTTP 端点：`http://localhost:3006/mcp`（**优先使用 `localhost`**，因代理默认绑定 IPv6 回环 `::1`；如需 IPv4 请在 `启动MCP.bat` 的 `pnpm dlx` 行尾加 `--host 127.0.0.1`）。
 - 运行期间请保持窗口开启，按 `Ctrl+C` 停止服务。
 
 ### 4. 验证服务与运行测试
@@ -121,11 +130,11 @@ curl.exe --noproxy "*" -s -X POST "http://localhost:3006/mcp" `
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}'
 ```
 
-运行完整 10 组自动化验收套件：
+运行完整 11 组自动化验收套件：
 
 ```powershell
 $env:PYTHONUTF8 = "1"
-python tests/verify_mcp.py
+uv run --frozen python tests/verify_mcp.py
 ```
 
 ---
@@ -199,7 +208,7 @@ python tests/verify_mcp.py
 
 1. **网页端连不上 `localhost:3006/mcp`**
    - 确认 `启动MCP.bat` 窗口仍在运行、`netstat -ano | findstr :3006` 可见监听；
-   - 优先使用 `http://localhost:3006/mcp`（默认绑定 IPv6 `::1`，`127.0.0.1` 会被拒绝；如需 IPv4 请在 bat 的 `npx` 行加 `--host 127.0.0.1`）。
+   - 优先使用 `http://localhost:3006/mcp`（默认绑定 IPv6 `::1`，`127.0.0.1` 会被拒绝；如需 IPv4 请在 bat 的 `pnpm dlx` 行加 `--host 127.0.0.1`）。
 2. **端口 3006 被占用**
    - 执行 `netstat -ano | findstr :3006` 定位 PID 后 `taskkill /PID <PID> /F`。
 3. **服务“活着但不响应”**
@@ -208,6 +217,6 @@ python tests/verify_mcp.py
    - 修改 `local_repo_mcp.py` / `mcp_review/*.py` / `config.json`：需重启 `启动MCP.bat`；
    - 修改 `projects.json`：每次调用实时读取，**无需重启**。
 5. **保留运行日志**
-   - 可将 `启动MCP.bat` 的 `npx` 行末尾追加 `>> "%~dp0proxy.log" 2>&1`，并用 `Get-Content proxy.log -Tail 50 -Wait` 实时查看。
+   - 可将 `启动MCP.bat` 的 `pnpm dlx` 行末尾追加 `>> "%~dp0proxy.log" 2>&1`，并用 `Get-Content proxy.log -Tail 50 -Wait` 实时查看。
 6. **Node.js 18 下请求返回 `ReferenceError: crypto is not defined`**
    - 底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto API（`globalThis.crypto`），请升级至 **Node.js 20+**；若需临时兼容 Node.js 18，可在启动前设置 `NODE_OPTIONS=--experimental-global-webcrypto`。

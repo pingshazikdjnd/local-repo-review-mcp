@@ -8,6 +8,22 @@ cd /d "%~dp0"
 :: 关闭本窗口的快速编辑模式，防止选中文字暂停控制台输出导致代理进程卡死
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0disable-quickedit.ps1"
 
+where pnpm >nul 2>nul
+if %errorlevel% neq 0 (
+    echo [错误] 未检测到 pnpm，请先安装 pnpm（npm install -g pnpm）！
+    echo.
+    pause
+    exit /b 1
+)
+
+where uv >nul 2>nul
+if %errorlevel% neq 0 (
+    echo [错误] 未检测到 uv，请先安装 uv（https://docs.astral.sh/uv/）！
+    echo.
+    pause
+    exit /b 1
+)
+
 if not exist "config.json" (
     echo [错误] 当前目录下找不到 config.json！
     echo 请确保此脚本与 config.json 放在同一个文件夹内。
@@ -22,7 +38,7 @@ echo 使用期间请勿关闭此窗口，按 Ctrl+C 可停止服务
 echo ==================================================
 echo.
 
-call npx -y @srbhptl39/mcp-superassistant-proxy@latest --config ./config.json --outputTransport streamableHttp
+call pnpm dlx @srbhptl39/mcp-superassistant-proxy@latest --config ./config.json --outputTransport streamableHttp
 
 echo.
 echo [提示] 代理已退出或启动异常，请检查上方日志。
