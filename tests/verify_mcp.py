@@ -1512,7 +1512,7 @@ async def test_10_independent_audit_remediation_suite() -> None:
         ch_lock = await local_repo_mcp.get_git_changes(str(clean_repo))
         assert ch_lock["summary"]["total_changed_files"] == 0, f"L-2 FAILED: untracked lockfile inflated total_changed_files: {ch_lock['summary']}"
 
-        # Verify 启动MCP.bat encoding (UTF-8 no BOM, CRLF, chcp 65001 >nul before first non-ASCII) & config.json relative path
+        # Verify 启动MCP.bat encoding (UTF-8 no BOM, CRLF, chcp 65001 >nul before first non-ASCII) & uv/config.json wiring
         bat_bytes = (ROOT_DIR / "启动MCP.bat").read_bytes()
         assert not bat_bytes.startswith(b"\xef\xbb\xbf"), "启动MCP.bat must not have UTF-8 BOM"
         bat_text = bat_bytes.decode("utf-8", errors="strict")
@@ -1522,9 +1522,51 @@ async def test_10_independent_audit_remediation_suite() -> None:
         assert chcp_idx != -1 and first_non_ascii_idx != -1 and chcp_idx < first_non_ascii_idx, (
             f"chcp 65001 >nul ({chcp_idx}) must appear before first non-ASCII char ({first_non_ascii_idx})"
         )
+        assert "where uv >nul 2>nul" in bat_text, "启动MCP.bat must check uv availability"
+        assert 'set "PROXY_PKG=@srbhptl39/mcp-superassistant-proxy@0.1.9"' in bat_text, (
+            "启动MCP.bat must pin mcp-superassistant-proxy to a verified version instead of @latest"
+        )
+        assert "pnpm dlx" in bat_text and "npx -y" in bat_text, (
+            "启动MCP.bat must prefer pnpm dlx with automatic npx -y fallback"
+        )
+        cfg_check_idx = bat_text.find('if not exist "config.json"')
+        findstr_uv_idx = bat_text.find("findstr /R /I")
+        where_uv_idx = bat_text.find("where uv >nul 2>nul")
+        assert 0 <= cfg_check_idx < findstr_uv_idx < where_uv_idx, (
+            "启动MCP.bat must check config.json existence and guard uv check behind config.json command inspection"
+        )
+        license_bytes = (ROOT_DIR / "LICENSE").read_bytes()
+        assert not license_bytes.startswith(b"\xef\xbb\xbf") and "MIT License" in license_bytes.decode("utf-8", errors="strict")
 
         cfg_data = json.loads((ROOT_DIR / "config.json").read_text(encoding="utf-8"))
-        assert cfg_data["mcpServers"]["local-repo"]["args"] == ["./local_repo_mcp.py"], cfg_data
+        srv_cfg = cfg_data["mcpServers"]["local-repo"]
+        assert srv_cfg["command"] == "uv", cfg_data
+        assert srv_cfg["args"] == ["run", "--frozen", "python", "./local_repo_mcp.py"], cfg_data
+
+        # Verify pyproject.toml, uv.lock, and requirements.txt sync (UTF-8 without BOM + no-build wheel guard)
+        import tomllib
+
+        pyproject_bytes = (ROOT_DIR / "pyproject.toml").read_bytes()
+        assert not pyproject_bytes.startswith(b"\xef\xbb\xbf"), "pyproject.toml must not have UTF-8 BOM"
+        pyproject_data = tomllib.loads(pyproject_bytes.decode("utf-8", errors="strict"))
+        uv_cfg = pyproject_data.get("tool", {}).get("uv", {})
+        assert uv_cfg.get("package") is False, f"pyproject.toml must set [tool.uv] package = false: {uv_cfg}"
+        assert uv_cfg.get("no-build") is True, f"pyproject.toml must set [tool.uv] no-build = true: {uv_cfg}"
+
+        lock_bytes = (ROOT_DIR / "uv.lock").read_bytes()
+        assert not lock_bytes.startswith(b"\xef\xbb\xbf"), "uv.lock must not have UTF-8 BOM"
+        lock_bytes.decode("utf-8", errors="strict")
+
+        req_lines = {
+            line.strip()
+            for line in (ROOT_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        pyproject_deps = {dep.strip() for dep in pyproject_data["project"]["dependencies"]}
+        assert req_lines == pyproject_deps, (
+            f"requirements.txt and pyproject.toml dependencies drifted: "
+            f"only_in_req={req_lines - pyproject_deps}, only_in_pyproject={pyproject_deps - req_lines}"
+        )
 
     print("[PASS] 10. Independent audit remediation suite (C-1, H-1..H-5, M-1..M-8, L-1..L-6)")
 

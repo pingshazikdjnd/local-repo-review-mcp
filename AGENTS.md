@@ -15,7 +15,7 @@ All future modifications by coding agents MUST preserve the invariants below.
 - **`mcp_review/outline.py`**: Precompiled Tree-sitter AST contract skeleton extractor (`typescript`, `tsx`, `javascript`, `python`, `rust`), tiered degradation (`>6000` chars per file), `regex-fallback`, and bounded LRU cache (100 entries / 300s TTL keyed by `(real_path, mtime_ns, size, include_imports)`).
 - **`mcp_review/search.py`**: Streaming `ripgrep` search (`_read_bounded_line` immune to asyncio's 64KB line limit) with 5s timeout + clean child termination, anti-flood `max_matches_per_file`, and pure-Python fallback sharing `RepoIgnoreMatcher`.
 - **`mcp_review/tree_and_slices.py`**: Strict breadth-first (BFS) `get_repo_tree` and batch `read_file_slices` with 1-based closed line intervals and item-boundary `omitted_items`.
-- **`tests/verify_mcp.py`**: 10-suite end-to-end acceptance and security regression suite.
+- **`tests/verify_mcp.py`**: 11-suite end-to-end acceptance and security regression suite.
 
 ---
 
@@ -23,8 +23,8 @@ All future modifications by coding agents MUST preserve the invariants below.
 
 ### Bridge, Encoding & Workspace Preservation
 1. **Do NOT break the bridge layer**: Preserve `config.json`, `启动MCP.bat`, `disable-quickedit.ps1`, the `local-repo` MCP server name, stdio transport, and `projects.json` hot-reload workspace resolution (`add_project`, `list_projects`, `resolve_repo`).
-2. **File encodings**: `启动MCP.bat` MUST remain **UTF-8 without BOM + CRLF** (with `chcp 65001 >nul` placed before any non-ASCII character). All `.py`, `.md`, `.json`, `.ps1`, and test fixture files MUST be **UTF-8 without BOM**.
-3. **Zero native C++ compilation on Windows**: Never add dependencies requiring MSVC Build Tools or `node-gyp`. Keep `requirements.txt` installable with `pip install --only-binary=:all: -r requirements.txt`.
+2. **File encodings**: `启动MCP.bat` MUST remain **UTF-8 without BOM + CRLF** (with `chcp 65001 >nul` placed before any non-ASCII character). All `.py`, `.md`, `.json`, `.toml`, `.lock`, `.ps1`, and test fixture files MUST be **UTF-8 without BOM**.
+3. **Zero native C++ compilation on Windows**: Never add dependencies requiring MSVC Build Tools or `node-gyp`. Keep `pyproject.toml` (`[tool.uv] no-build = true`, `package = false`) + `uv.lock` installable via `uv sync --frozen`, and keep `requirements.txt` in sync and installable with `pip install --only-binary=:all: -r requirements.txt`.
 
 ### Gemini / AI Studio Schema Compatibility & Concurrency
 4. **Strict flat JSON Schema**: Wire `inputSchema` of every registered tool MUST contain zero `$ref`, `$defs`, `oneOf`, `anyOf`, `allOf`, or `not`. Avoid optional `None` union defaults (`str | None = None`) on tool parameters; use empty string / sentinel defaults (`""`, `0`, `False`) or flat `TypedDict` with `NotRequired[...]`.
@@ -62,10 +62,10 @@ Run both checks after any code change:
 $env:PYTHONUTF8 = "1"
 
 # 1. Bytecode compile + 0 unused imports check
-python -c "import ast, pathlib, py_compile; files = [pathlib.Path('local_repo_mcp.py'), *sorted(pathlib.Path('mcp_review').glob('*.py')), pathlib.Path('tests/verify_mcp.py')]; [py_compile.compile(str(f), doraise=True) for f in files]; print('COMPILE_OK')"
+uv run --frozen python -c "import ast, pathlib, py_compile; files = [pathlib.Path('local_repo_mcp.py'), *sorted(pathlib.Path('mcp_review').glob('*.py')), pathlib.Path('tests/verify_mcp.py')]; [py_compile.compile(str(f), doraise=True) for f in files]; print('COMPILE_OK')"
 
-# 2. Full 10-suite acceptance & security regression suite
-python tests/verify_mcp.py
+# 2. Full 11-suite acceptance & security regression suite
+uv run --frozen python tests/verify_mcp.py
 ```
 
-All 10 suites in `tests/verify_mcp.py` (including live stdio MCP JSON-RPC schema verification, 3-stack Tree-sitter golden tests, anti-RCE `diff.external` + `filter.*.clean`, NTFS Junction/ADS sandbox, PEM redaction, and tight-budget bounds) must pass with exit code `0` and zero lingering `rg.exe` processes.
+All 11 suites in `tests/verify_mcp.py` (including live stdio MCP JSON-RPC schema verification, 3-stack Tree-sitter golden tests, anti-RCE `diff.external` + `filter.*.clean`, NTFS Junction/ADS sandbox, PEM redaction, tight-budget bounds, and Windows safe EOL inheritance) must pass with exit code `0` and zero lingering `rg.exe` processes.

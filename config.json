@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "local-repo": {
-      "command": "python",
-      "args": ["./local_repo_mcp.py"],
+      "command": "uv",
+      "args": ["run", "--frozen", "python", "./local_repo_mcp.py"],
       "env": {
         "PYTHONUTF8": "1"
       }
