@@ -23,7 +23,7 @@
 网页端大模型（Google AI Studio 等 + MCP SuperAssistant 浏览器插件）
       │  Streamable HTTP: http://localhost:3006/mcp
       ▼
-mcp-superassistant-proxy（Node.js，由 pnpm dlx 启动）
+mcp-superassistant-proxy（Node.js，由 pnpm dlx / npx 启动）
       │  MCP stdio (JSON-RPC)
       ▼
 local_repo_mcp.py（Python / FastMCP）
@@ -60,7 +60,7 @@ projects.json（本机项目清单）+ 本地硬盘代码仓库
 
 | 文件 | 作用 | 说明 |
 | :--- | :--- | :--- |
-| `启动MCP.bat` | **Windows 一键启动入口** | 含快速编辑保护，启动 `mcp-superassistant-proxy`（UTF-8 无 BOM + CRLF，依赖首部 `chcp 65001 >nul`） |
+| `启动MCP.bat` | **Windows 一键启动入口** | 含快速编辑保护，优先 `pnpm dlx`、自动降级 `npx -y` 启动固定版本代理（UTF-8 无 BOM + CRLF，依赖首部 `chcp 65001 >nul`） |
 | `disable-quickedit.ps1` | 关闭当前 cmd 窗口快速编辑模式 | 防止误选控制台文字导致代理输出阻塞卡死 |
 | `config.json` | 代理配置文件 | 配置 stdio MCP 启动命令（默认 `uv run --frozen python ./local_repo_mcp.py`，从其他目录调用时改为绝对路径） |
 | `local_repo_mcp.py` | MCP 服务器主入口 | FastMCP 工具注册与并发调度 |
@@ -79,7 +79,7 @@ projects.json（本机项目清单）+ 本地硬盘代码仓库
 
 - **[uv](https://docs.astral.sh/uv/)**（推荐，用于自动管理隔离 `.venv` 与锁定依赖）
 - **Python 3.11+**（使用 `uv` 时可自动探测或按需安装）
-- **Node.js 20+** 与 **pnpm**（`启动MCP.bat` 通过 `pnpm dlx` 运行 `@srbhptl39/mcp-superassistant-proxy`；其底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto `globalThis.crypto`）
+- **Node.js 20+**（推荐搭配 **pnpm**，`启动MCP.bat` 优先用 `pnpm dlx`，未安装 `pnpm` 时自动降级用 `npx -y` 运行固定版本的 `@srbhptl39/mcp-superassistant-proxy`；其底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto `globalThis.crypto`）
 - **Git**（需在 `PATH` 中可用）
 
 推荐使用 `uv` 一键同步锁定的预编译依赖并创建 `.venv`（`pyproject.toml` 已配置 `no-build = true`，确保零本地 C++ 编译）：
@@ -114,7 +114,7 @@ uv sync --frozen
 
 双击运行 **`启动MCP.bat`**，等待窗口打印监听日志（默认监听 `http://localhost:3006/mcp`）。
 
-- 在浏览器插件 **MCP SuperAssistant** 中配置 Streamable HTTP 端点：`http://localhost:3006/mcp`（**优先使用 `localhost`**，因代理默认绑定 IPv6 回环 `::1`；如需 IPv4 请在 `启动MCP.bat` 的 `pnpm dlx` 行尾加 `--host 127.0.0.1`）。
+- 在浏览器插件 **MCP SuperAssistant** 中配置 Streamable HTTP 端点：`http://localhost:3006/mcp`（**优先使用 `localhost`**，因代理默认绑定 IPv6 回环 `::1`；如需 IPv4 请在 `启动MCP.bat` 的 `call %PROXY_RUNNER%` 启动行尾加 `--host 127.0.0.1`）。
 - 运行期间请保持窗口开启，按 `Ctrl+C` 停止服务。
 
 ### 4. 验证服务与运行测试
@@ -208,7 +208,7 @@ uv run --frozen python tests/verify_mcp.py
 
 1. **网页端连不上 `localhost:3006/mcp`**
    - 确认 `启动MCP.bat` 窗口仍在运行、`netstat -ano | findstr :3006` 可见监听；
-   - 优先使用 `http://localhost:3006/mcp`（默认绑定 IPv6 `::1`，`127.0.0.1` 会被拒绝；如需 IPv4 请在 bat 的 `pnpm dlx` 行加 `--host 127.0.0.1`）。
+   - 优先使用 `http://localhost:3006/mcp`（默认绑定 IPv6 `::1`，`127.0.0.1` 会被拒绝；如需 IPv4 请在 bat 的 `call %PROXY_RUNNER%` 启动行加 `--host 127.0.0.1`）。
 2. **端口 3006 被占用**
    - 执行 `netstat -ano | findstr :3006` 定位 PID 后 `taskkill /PID <PID> /F`。
 3. **服务“活着但不响应”**
@@ -217,6 +217,6 @@ uv run --frozen python tests/verify_mcp.py
    - 修改 `local_repo_mcp.py` / `mcp_review/*.py` / `config.json`：需重启 `启动MCP.bat`；
    - 修改 `projects.json`：每次调用实时读取，**无需重启**。
 5. **保留运行日志**
-   - 可将 `启动MCP.bat` 的 `pnpm dlx` 行末尾追加 `>> "%~dp0proxy.log" 2>&1`，并用 `Get-Content proxy.log -Tail 50 -Wait` 实时查看。
+   - 可将 `启动MCP.bat` 的 `call %PROXY_RUNNER%` 启动行末尾追加 `>> "%~dp0proxy.log" 2>&1`，并用 `Get-Content proxy.log -Tail 50 -Wait` 实时查看。
 6. **Node.js 18 下请求返回 `ReferenceError: crypto is not defined`**
    - 底层 `@modelcontextprotocol/sdk` 依赖全局 Web Crypto API（`globalThis.crypto`），请升级至 **Node.js 20+**；若需临时兼容 Node.js 18，可在启动前设置 `NODE_OPTIONS=--experimental-global-webcrypto`。

@@ -8,12 +8,22 @@ cd /d "%~dp0"
 :: 关闭本窗口的快速编辑模式，防止选中文字暂停控制台输出导致代理进程卡死
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0disable-quickedit.ps1"
 
+set "PROXY_PKG=@srbhptl39/mcp-superassistant-proxy@0.1.9"
+set "PROXY_RUNNER="
+
 where pnpm >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [错误] 未检测到 pnpm，请先安装 pnpm（npm install -g pnpm）！
-    echo.
-    pause
-    exit /b 1
+if not errorlevel 1 (
+    set "PROXY_RUNNER=pnpm dlx"
+) else (
+    where npx >nul 2>nul
+    if not errorlevel 1 (
+        set "PROXY_RUNNER=npx -y"
+    ) else (
+        echo [错误] 未检测到 pnpm 或 npx，请先安装 Node.js 20+（推荐同时安装 pnpm）！
+        echo.
+        pause
+        exit /b 1
+    )
 )
 
 if not exist "config.json" (
@@ -38,11 +48,12 @@ if not errorlevel 1 (
 
 echo ==================================================
 echo 正在启动本地 MCP 代理 (Streamable HTTP: localhost:3006/mcp)
+echo 运行方式: %PROXY_RUNNER% %PROXY_PKG%
 echo 使用期间请勿关闭此窗口，按 Ctrl+C 可停止服务
 echo ==================================================
 echo.
 
-call pnpm dlx @srbhptl39/mcp-superassistant-proxy@latest --config ./config.json --outputTransport streamableHttp
+call %PROXY_RUNNER% %PROXY_PKG% --config ./config.json --outputTransport streamableHttp
 
 echo.
 echo [提示] 代理已退出或启动异常，请检查上方日志。
